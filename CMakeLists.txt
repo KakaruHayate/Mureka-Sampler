@@ -39,7 +39,6 @@ add_executable(svs_cli
     src/svs/conditioner.cpp
     src/svs/dit.cpp
     src/svs/vocos.cpp
-    src/svs/fft.cpp
 )
 target_link_libraries(svs_cli PRIVATE ggml)
-target_include_directories(svs_cli PRIVATE src)
+target_include_directories(svs_cli PRIVATE src third_party/pocketfft)
