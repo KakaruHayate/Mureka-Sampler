@@ -277,6 +277,76 @@ cosine 只有 0.344，h=0.5 的 Euler 步本身就是发散的。）
 
 ---
 
+## attention：为什么占 47.5%，以及怎么降下来
+
+### 诊断
+
+两条 CFG lane 被融进**一条 2T 长的序列**，而 attention 是 O(N²)：
+
+| | FLOPs / 层（T=2869, hidden=1024） |
+|---|---|
+| attention（融合 2T） | `4·(2T)²·hidden` = 135 GFLOP |
+| matmul | `2·(2T)·(4·1024² + 3·1024·4096)` = 193 GFLOP |
+
+→ attention 占 41%，与实测 47.5% 吻合。
+
+**这不是实现低效。** gsv.cpp 里 attention 只占 20% 是因为序列短得多——二次项
+还没起来。按同样的 hidden 估算，N≈500 时 attention 占比会掉到 ~6%。
+
+### 修法：attention 用 batch=2 而不是融合序列
+
+两条 lane 本来就不互相 attend（mask 已经阻断了跨 lane），所以**融合对 attention
+毫无必要**。所有线性算子（matmul / norm）是 O(N)，融合是免费的，保持不变；
+只把 attention 拆成 `batch=2 × T`：
+
+```
+q/k/v  {1024, 2T}  ->  reshape {64,16,2T,1}  ->  RoPE（需要 2T 的 pos 向量，
+                                                 两条 lane 的 pos 斜坡不同）
+                   ->  reshape {64,16,T,2}   （lane-major，普通 reshape 就是正确切分）
+                   ->  permute {64,T,16,2}
+                   ->  flash_attn_ext(q,k,v, mask{T,T,1,2})
+                   ->  {64,16,T,2}  已经是 (hd,heads) 相邻，直接展平成 {1024,T,2}
+                   ->  o_proj -> reshape {1024,2T}
+```
+
+mask 也从 `{2T,2T}` 变成 `{T,T,1,2}`（每 lane 一个平面）：
+- lane 0：全零，根本不需要 mask
+- lane 1：前缀列置 -inf
+
+mask 显存 65.8 MB → 32.9 MB。
+
+**坑**：`ggml_flash_attn_ext` 的输出**已经是** `{hd, heads, n_q, batch}`。我一开始
+多写了一次 `permute(0,2,1,3)`，导致 `(hd, heads)` 不再相邻、展平成 kHidden 时错位，
+velocity 直接掉到 0.90/0.83。
+
+### 实测
+
+| | fused（旧） | batched（新） |
+|---|---|---|
+| FLASH_ATTN_EXT / 步 | 22 × 23319 µs = **513 ms** | 22 × 15732 µs = **346 ms**（-33%）|
+| FA 吞吐 | 5783 GFLOPS | 4286 GFLOPS |
+| 整个 step 的 GPU 时间 | 1080 ms | **831 ms**（-23%）|
+| 32 步 wall（交错 A/B，3 次中位数）| 30.3 s | **28.9 s（-4.6%）** |
+
+**wall 只降 4.6% 而不是 23%**：batch=2 时 FA 的单调用效率下降（4286 vs 5783
+GFLOPS），吃掉了一部分收益。数学结果完全等价：
+- velocity 0.99999584 / 0.99999266（旧 0.99999583 / 0.99999276）
+- 等长用例 velocity 0.99999804 / 0.99999843（旧 0.99999804 / 0.99999845）
+- vocos_spec 0.99997370 / waveform 0.99992521（与旧值逐位相同）
+
+保留了 `--fused-attn` 作为 A/B 对照（它仍能复现旧数字），
+`--explicit-attn` 作为显式 attention 参考实现。
+
+### 还有多少空间
+
+- 真正省不掉的：N=T=2869 由算法决定，attention 的 2·T² 项是硬成本。
+- 可试的：**lane 0 的 FA 不需要 mask**——可以拆成两次调用（lane0 无 mask、
+  lane1 带 mask），省掉 lane0 每层的 mask 读取。预期收益个位数百分比。
+- lane 1 的序列里前缀部分是纯浪费（被 mask 掉），若能只跑它自己的 L 个 token
+  可以再省 —— 但两条 lane 长度不同就无法 batch，需要两次调用。
+
+---
+
 ## 图优化缺口（用户关注点）
 
 ### 缺口 ①：`cond_mlp` 每步重算

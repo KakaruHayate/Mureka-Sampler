@@ -1,52 +1,45 @@
-# Mureka-Sampler
+﻿# Mureka-Sampler
 
 Scaling the UTAU sampler through pre-trained generative models.
 
-当前实现：SoulX-Singer SVS 推理，直接用 ggml + Vulkan。范围刻意收窄：
+褰撳墠瀹炵幇锛歋oulX-Singer SVS 鎺ㄧ悊锛岀洿鎺ョ敤 ggml + Vulkan銆傝寖鍥村埢鎰忔敹绐勶細
 
-- **DiT** — 22 层 DiffLlama flow-matching denoiser（CFG、midpoint Euler）
-- **Vocos** — 30 块 ConvNeXtV2 声码器 + host 侧 iSTFT
-- **DBCache** — FnB0 块缓存 + 一阶 TaylorSeer 预测
+- **DiT** 鈥?22 灞?DiffLlama flow-matching denoiser锛圕FG銆乵idpoint Euler锛?- **Vocos** 鈥?30 鍧?ConvNeXtV2 澹扮爜鍣?+ host 渚?iSTFT
+- **DBCache** 鈥?FnB0 鍧楃紦瀛?+ 涓€闃?TaylorSeer 棰勬祴
 
-不实现也不依赖任何外部预处理模型（人声分离 / ASR / 音高提取 / SVC）。
-
+涓嶅疄鐜颁篃涓嶄緷璧栦换浣曞閮ㄩ澶勭悊妯″瀷锛堜汉澹板垎绂?/ ASR / 闊抽珮鎻愬彇 / SVC锛夈€?
 ## Status
 
-| 里程碑 | 内容 | 状态 |
+| 閲岀▼纰?| 鍐呭 | 鐘舵€?|
 |---|---|---|
-| **M0** | ggml v0.19.0 + Vulkan 构建与全量算子验证 | **完成**（16617/16617 算子测试通过）|
-| **M1** | 纯净 SVS runtime（DiT + Vocos）逐阶段对拍 | **完成** |
-| — | DBCache FnB0 + TaylorSeer 一阶 | **完成** |
-| **M2** | 精度与量化：F16 权重、Q8_0 混合权重 | **完成**（F16 激活计算未做）|
-| **M3** | Vulkan kernel 级优化 | 未开始 |
+| **M0** | ggml v0.19.0 + Vulkan 鏋勫缓涓庡叏閲忕畻瀛愰獙璇?| **瀹屾垚**锛?6617/16617 绠楀瓙娴嬭瘯閫氳繃锛墊
+| **M1** | 绾噣 SVS runtime锛圖iT + Vocos锛夐€愰樁娈靛鎷?| **瀹屾垚** |
+| 鈥?| DBCache FnB0 + TaylorSeer 涓€闃?| **瀹屾垚** |
+| **M2** | 绮惧害涓庨噺鍖栵細F16 鏉冮噸銆丵8_0 娣峰悎鏉冮噸 | **瀹屾垚**锛團16 婵€娲昏绠楁湭鍋氾級|
+| **M3** | Vulkan kernel 绾т紭鍖?| 鏈紑濮?|
 
-### 精度 / 量化（M2）
-
-三种权重格式都支持，用 `tools/export_svs.py --dtype` 导出。峰值显存为整条
-流水线（diT 32 步 + Vocos）。denoise 为同批次交错测量的 3 次中位数。
-
-| 格式 | 文件 | 加载 | denoise(32) | 峰值显存 | vel_cond | waveform |
+### 绮惧害 / 閲忓寲锛圡2锛?
+涓夌鏉冮噸鏍煎紡閮芥敮鎸侊紝鐢?`tools/export_svs.py --dtype` 瀵煎嚭銆傚嘲鍊兼樉瀛樹负鏁存潯
+娴佹按绾匡紙diT 32 姝?+ Vocos锛夈€俤enoise 涓哄悓鎵规浜ら敊娴嬮噺鐨?3 娆′腑浣嶆暟銆?
+| 鏍煎紡 | 鏂囦欢 | 鍔犺浇 | denoise(32) | 宄板€兼樉瀛?| vel_cond | waveform |
 |---|---|---|---|---|---|---|
 | `f32` | 2818 MB | 3817 ms | 32.8 s | 5337 MiB | 0.99999572 | 0.99992666 |
-| **`f16`（默认）** | **1410 MB** | **2495 ms** | **29.5 s** | **3953 MiB** | **0.99999583** | **0.99992521** |
+| **`f16`锛堥粯璁わ級** | **1410 MB** | **2495 ms** | **29.5 s** | **3953 MiB** | **0.99999583** | **0.99992521** |
 | `q8` | 801 MB | 1638 ms | 28.6 s | 3425 MiB | 0.99998958 | 0.99945252 |
 
-F16 是默认：体积和显存都减半，速度提升约 10%，而对拍指标与 F32 完全一致
-（差异在噪声内）。
-
-Q8_0 只量化 matmul 权重（DiT 22 层 + Vocos pwconv/head），norm/bias/卷积核/
-embedding 表保持 F16。它的显存比 F16 再省 528 MiB、加载再快 34%，但
-waveform cosine 从 0.99993 降到 0.99945 —— 是**可测的**下降，适合小显存场景，
-默认不启用。
-
+F16 鏄粯璁わ細浣撶Н鍜屾樉瀛橀兘鍑忓崐锛岄€熷害鎻愬崌绾?10%锛岃€屽鎷嶆寚鏍囦笌 F32 瀹屽叏涓€鑷?锛堝樊寮傚湪鍣０鍐咃級銆?
+Q8_0 鍙噺鍖?matmul 鏉冮噸锛圖iT 22 灞?+ Vocos pwconv/head锛夛紝norm/bias/鍗风Н鏍?
+embedding 琛ㄤ繚鎸?F16銆傚畠鐨勬樉瀛樻瘮 F16 鍐嶇渷 528 MiB銆佸姞杞藉啀蹇?34%锛屼絾
+waveform cosine 浠?0.99993 闄嶅埌 0.99945 鈥斺€?鏄?*鍙祴鐨?*涓嬮檷锛岄€傚悎灏忔樉瀛樺満鏅紝
+榛樿涓嶅惎鐢ㄣ€?
 ```powershell
 python tools/export_svs.py --checkpoint <model.pt> --out models/svs-f16.bin --dtype f16
 python tools/export_svs.py --checkpoint <model.pt> --out models/svs-q8.bin  --dtype q8
 ```
 
-### 对拍结果（Vulkan，对比 Python 参考）
+### 瀵规媿缁撴灉锛圴ulkan锛屽姣?Python 鍙傝€冿級
 
-| 阶段 | cosine | max_abs |
+| 闃舵 | cosine | max_abs |
 |---|---|---|
 | reference_mel | 1.00000000 | 1.55e-4 |
 | conditioning | 0.99999960 | 1.33e-2 |
@@ -55,27 +48,25 @@ python tools/export_svs.py --checkpoint <model.pt> --out models/svs-q8.bin  --dt
 | vocos_spec | 0.99997193 | 4.5e0 |
 | waveform | 0.99992666 | 1.53e-1 |
 
-### 性能（RTX 2070，32 步，T=2869 / L=2548）
-
-| 配置 | 耗时 |
+### 鎬ц兘锛圧TX 2070锛?2 姝ワ紝T=2869 / L=2548锛?
+| 閰嶇疆 | 鑰楁椂 |
 |---|---|
-| DiT denoise（基线） | ~33 s |
-| DiT denoise（DBCache, 阈值 0.06） | ~25 s（1.34×）|
+| DiT denoise锛堝熀绾匡級 | ~33 s |
+| DiT denoise锛圖BCache, 闃堝€?0.06锛?| ~25 s锛?.34脳锛墊
 | Vocos | ~2.3 s |
 
-## 构建
+## 鏋勫缓
 
-需要 Vulkan SDK、MSVC 与 CMake。
-
+闇€瑕?Vulkan SDK銆丮SVC 涓?CMake銆?
 ```powershell
 git submodule update --init --recursive
 cmake -S . -B build/svs -G Ninja -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build build/svs --config Release -j 8
 ```
 
-## 权重
+## 鏉冮噸
 
-`models/*.bin` 不在仓库内。从 SoulX-Singer 官方 checkpoint 导出（推荐 F16）：
+`models/*.bin` 涓嶅湪浠撳簱鍐呫€備粠 SoulX-Singer 瀹樻柟 checkpoint 瀵煎嚭锛堟帹鑽?F16锛夛細
 
 ```powershell
 python tools/export_svs.py `
@@ -83,7 +74,7 @@ python tools/export_svs.py `
   --out models/svs-f16.bin --dtype f16
 ```
 
-## 用法
+## 鐢ㄦ硶
 
 ```powershell
 build/svs/svs_cli.exe `
@@ -95,62 +86,44 @@ build/svs/svs_cli.exe `
   --steps 32 --cfg 3 --out out.wav
 ```
 
-后端名是 `Vulkan0`。
-
-DBCache 默认关闭：
-
+鍚庣鍚嶆槸 `Vulkan0`銆?
+DBCache 榛樿鍏抽棴锛?
 ```
---cache                 启用 FnB0 缓存
---cache-fn 2            跳过 Mn 的 block 数（Fn）
---cache-threshold 0.06  velocity 相对 L1 变化阈值
---cache-max-cont 3      连续命中上限
---explicit-attn         用显式 attention（更确定性，但占 2.1 GB）
---no-coopmat2           全局关闭 coopmat2（逐位可复现，2.4–3.0× 慢）
+--cache                 鍚敤 FnB0 缂撳瓨
+--cache-fn 2            璺宠繃 Mn 鐨?block 鏁帮紙Fn锛?--cache-threshold 0.06  velocity 鐩稿 L1 鍙樺寲闃堝€?--cache-max-cont 3      杩炵画鍛戒腑涓婇檺
+--explicit-attn         鐢ㄦ樉寮?attention锛堟洿纭畾鎬э紝浣嗗崰 2.1 GB锛?--no-coopmat2           鍏ㄥ眬鍏抽棴 coopmat2锛堥€愪綅鍙鐜帮紝2.4鈥?.0脳 鎱級
 ```
 
-## 参考实现与对拍
+## 鍙傝€冨疄鐜颁笌瀵规媿
 
-**基准用例规定：`prompt_frames == target_frames`。** 用
-`tools/make_equal_length_case.py` 把 target 截断到与 prompt 相同帧数
-（保持内容不同）。现有等长用例在 `build/eq`（321 / 321 帧）。
-
-`tools/ref_svs.py` 只用 torch/numpy 复现上游推理路径，逐阶段导出张量用于对拍。
-它刻意不依赖 transformers / diffusers。
-
+**鍩哄噯鐢ㄤ緥瑙勫畾锛歚prompt_frames == target_frames`銆?* 鐢?`tools/make_equal_length_case.py` 鎶?target 鎴柇鍒颁笌 prompt 鐩稿悓甯ф暟
+锛堜繚鎸佸唴瀹逛笉鍚岋級銆傜幇鏈夌瓑闀跨敤渚嬪湪 `build/eq`锛?21 / 321 甯э級銆?
+`tools/ref_svs.py` 鍙敤 torch/numpy 澶嶇幇涓婃父鎺ㄧ悊璺緞锛岄€愰樁娈靛鍑哄紶閲忕敤浜庡鎷嶃€?瀹冨埢鎰忎笉渚濊禆 transformers / diffusers銆?
 ```powershell
 python tools/ref_svs.py --stage all --steps 32 --cfg 3 --vel-steps 32 ...
 build/svs/svs_cli.exe ... --ref-dir build/eq --steps 32 --cfg 3
 ```
 
-**对拍方法很重要**：32 步的 mel 无法跨语言对上，因为该 ODE 在 32 步里会把单步
-误差放大约 1.6e4 倍（实测按 1.35×/步 几何增长）。有意义的锚点是单步 velocity、
-前 2–4 步的 latent、以及 conditioning/mel 前端；长跑稳定性用同实现不同配置
-A/B 评估。
+**瀵规媿鏂规硶寰堥噸瑕?*锛?2 姝ョ殑 mel 鏃犳硶璺ㄨ瑷€瀵逛笂锛屽洜涓鸿 ODE 鍦?32 姝ラ噷浼氭妸鍗曟
+璇樊鏀惧ぇ绾?1.6e4 鍊嶏紙瀹炴祴鎸?1.35脳/姝?鍑犱綍澧為暱锛夈€傛湁鎰忎箟鐨勯敋鐐规槸鍗曟 velocity銆?鍓?2鈥? 姝ョ殑 latent銆佷互鍙?conditioning/mel 鍓嶇锛涢暱璺戠ǔ瀹氭€х敤鍚屽疄鐜颁笉鍚岄厤缃?A/B 璇勪及銆?
+鍙﹀ `--stage velocity` 鐨?`t = 0.5 / steps`锛屽繀椤讳笌鐢熸垚鍙傝€冩椂鐨?`--vel-steps`
+涓€鑷淬€?
+## 宸茬煡闂
 
-另外 `--stage velocity` 的 `t = 0.5 / steps`，必须与生成参考时的 `--vel-steps`
-一致。
+**`ggml-vulkan` 鐨?coopmat2 璺緞鍦?Turing锛圧TX 20xx锛変笂闈炵‘瀹氥€?* 鍚屼竴鏉″懡浠?閲嶅杩愯缁撴灉涓嶉€愪綅涓€鑷达紱`GGML_VK_DISABLE_COOPMAT2=1` 鍙彉鎴愰€愪綅涓€鑷达紙瀹炴祴
+`identical=True`锛夛紝浠ｄ环鏄?2.4鈥?.0脳 鍙樻參锛?5鈥?1 s 鈫?73 s锛夈€?
+鍏抽棴鍚庣簿搴﹀弽鑰岀暐濂斤紝璇存槑 cm2 璺緞鍦?Turing 涓婁笉鍙槸涓嶇‘瀹氾紝绮惧害涔熺暐宸細
 
-## 已知问题
-
-**`ggml-vulkan` 的 coopmat2 路径在 Turing（RTX 20xx）上非确定。** 同一条命令
-重复运行结果不逐位一致；`GGML_VK_DISABLE_COOPMAT2=1` 可变成逐位一致（实测
-`identical=True`），代价是 2.4–3.0× 变慢（25–31 s → 73 s）。
-
-关闭后精度反而略好，说明 cm2 路径在 Turing 上不只是不确定，精度也略差：
-
-| 模式 | 32 步耗时 | 确定性 | vel_cond | waveform |
+| 妯″紡 | 32 姝ヨ€楁椂 | 纭畾鎬?| vel_cond | waveform |
 |---|---|---|---|---|
-| 默认（coopmat2 开） | 25–31 s | 否 | 0.99999572 | 0.99992666 |
-| `--no-coopmat2` | 73 s | **逐位一致** | 0.99999965 | 0.99998179 |
+| 榛樿锛坈oopmat2 寮€锛?| 25鈥?1 s | 鍚?| 0.99999572 | 0.99992666 |
+| `--no-coopmat2` | 73 s | **閫愪綅涓€鑷?* | 0.99999965 | 0.99998179 |
 
-已排除：split-K（本项目 `split_k=1`，reduce 不参与）、async 提交、命令缓冲
-串行化、算子融合，以及「只有 FA 的 cm2 kernel」这一假设（把 Turing 上的
-`FA_COOPMAT2` 强制降级到 `FA_SCALAR` 后仍然不一致，且慢 3×）。所以问题在
-coopmat2 matmul 本身，属 upstream 范畴。
-
-详见 [NOTES.md](NOTES.md)，其中记录了 20 条实现坑、图优化分析、以及 DBCache
-与本次 coopmat2 排查的完整实测数据。
-
+宸叉帓闄わ細split-K锛堟湰椤圭洰 `split_k=1`锛宺educe 涓嶅弬涓庯級銆乤sync 鎻愪氦銆佸懡浠ょ紦鍐?涓茶鍖栥€佺畻瀛愯瀺鍚堬紝浠ュ強銆屽彧鏈?FA 鐨?cm2 kernel銆嶈繖涓€鍋囪锛堟妸 Turing 涓婄殑
+`FA_COOPMAT2` 寮哄埗闄嶇骇鍒?`FA_SCALAR` 鍚庝粛鐒朵笉涓€鑷达紝涓旀參 3脳锛夈€傛墍浠ラ棶棰樺湪
+coopmat2 matmul 鏈韩锛屽睘 upstream 鑼冪暣銆?
+璇﹁ [NOTES.md](NOTES.md)锛屽叾涓褰曚簡 20 鏉″疄鐜板潙銆佸浘浼樺寲鍒嗘瀽銆佷互鍙?DBCache
+涓庢湰娆?coopmat2 鎺掓煡鐨勫畬鏁村疄娴嬫暟鎹€?
 ## License
 
-MIT — 见 [LICENSE](LICENSE)。
+MIT 鈥?瑙?[LICENSE](LICENSE)銆?
