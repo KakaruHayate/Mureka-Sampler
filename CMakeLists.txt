@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(svs CXX)
+project(svs C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -27,6 +27,7 @@ add_executable(svs_cli
     src/svs/dit.cpp
     src/svs/vocos.cpp
     src/svs/fft.cpp
+    third_party/kissfft/kiss_fft.c
 )
 target_link_libraries(svs_cli PRIVATE ggml)
-target_include_directories(svs_cli PRIVATE src)
+target_include_directories(svs_cli PRIVATE src third_party)
