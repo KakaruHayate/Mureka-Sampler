@@ -618,6 +618,83 @@ RoPE，那条经验不适用。
 
 ---
 
+## 两条新线索的探索结果
+
+### 线索 A：Vocos 的 `conv_direct_1d` —— 目标错了，真正的大头是 host iSTFT
+
+先测量（`SVS_VOCOS_PROF=1`）：
+
+```
+[vocos-prof] build=3.5 compute=419.3 spec_get=15.7 istft=1898.2 ms
+[svs] vocos: 2339.7 ms
+```
+
+**81% 的时间在 host 端 iSTFT，卷积（GPU）只有 419 ms。** 所以从
+ggml-audio-patch 里引 `conv_direct_1d` 会瞄准错误的那 18%。
+
+IFFT 本身已经是 1920 = 128×15 的 Cooley-Tukey，但 stage 2 在**最内层**用
+`(q * (k*P+p)) % n` 算 twiddle 下标——约 73M 次复乘，每次一个取模 + 两次随机
+表读；而且所有 scratch 缓冲都在每帧的 lambda 里重新分配。
+
+重写成标准 twiddle 形式：
+
+```
+X[k*P+p] = Σ_q A[q][p] · W_n^{q p} · W_Q^{q k}
+```
+
+两张 twiddle 表预计算成扁平数组（`W_n^{qp}` 因为 `q*p < n` 无需取模，
+`W_Q^{qk}` 按 k-major 存），scratch 提到帧循环外，stage 2 内层沿 p 连续化。
+
+| | 之前 | 之后 |
+|---|---|---|
+| iSTFT | 1898.2 ms | **499.1 ms（-74%）** |
+| Vocos 总计 | 2339.7 ms | **1050.7 ms（-55%）** |
+| waveform cosine | 0.99992521 | **0.99992521（不变）** |
+| vocos_spec cosine | 0.99997370 | 0.99997370（不变） |
+
+409 ms 的卷积工作不值得为它移植 327 KB 补丁，这条线索到此为止。
+
+### 线索 B：DBCache 每步固定开销 —— 前提错了，但挖出真开销
+
+之前从「cached ≈ 0.31 s」推断每步有 ~0.2 s 固定开销。**加计时器后这个推断被
+证伪**（`SVS_STEP_PROF=1`，32 步 / 14 full + 18 cached）：
+
+```
+[step-prof] taylor+rm=926.5 prep=184.8 compute=13415.4 download=24.7 ms (sum 14551)
+```
+
+反推：`32·F = 24732`（无缓存）→ `F = 773 ms`；
+`14·773 + 18·C = 13415` → `C = 144 ms` = **全步的 18.6%**，
+与「embed + fn=2 层 + head」的理论值完全吻合。**没有隐藏开销。**
+
+但 `taylor+rm` 是真实的：**每个 full 步 66 ms**（占缓存运行 6.3%）。原因是
+两条 CFG lane 被告知同一份 `rm_host`，却被写成两个独立缓冲、循环跑两遍：
+
+```cpp
+for (int l = 0; l < 2; ++l) {          // 两遍完全相同的工作
+    s.h_rm_prev[l] = s.h_rm[l];        // 2 × 23.5 MB 拷贝
+    for (size_t i = 0; i < span; ++i)
+        s.h_rm_delta[l][i] = (rm_host[i] - s.h_rm_prev[l][i]) / float(gap);   // 除法
+}
+```
+
+改成单一 `{kHidden, 2T}` 缓冲、一遍循环、`inv_gap` 乘法代替除法：
+
+| | 之前 | 之后 |
+|---|---|---|
+| `taylor+rm` 总计 | 926.5 ms | **514.4 ms（-44%）** |
+| 每 full 步 | 66 ms | **37 ms** |
+| `prep`（含复用 xin 缓冲）| 184.8 ms | 167.6 ms |
+
+质量不变：cache vs no-cache cosine 0.999006（改前 0.999002，差异来自
+`1/gap*gap` 的浮点舍入），与改前的缓存构建互相 cosine 0.999993。
+
+**剩下的杠杆**：cached 步只剩 144 ms，而 `fn=2` 是可调参数。降到 `fn=1`
+能再省约 31 ms/命中步（18 次命中 → ~560 ms），代价是缓存质量。这属于参数
+调优而非实现问题，留给后续按质量曲线决定。
+
+---
+
 ## 图优化缺口（用户关注点）
 
 ### 缺口 ①：`cond_mlp` 每步重算

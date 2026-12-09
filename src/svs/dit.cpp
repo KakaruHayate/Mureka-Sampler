@@ -18,7 +18,10 @@
 #include "ggml-backend.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -249,13 +252,12 @@ struct Dit::Impl {
     // them host-side avoids every ggml_cpy between graphs (a cpy result is a
     // VIEW of its destination, which made cross-graph hand-off unreliable).
     ggml_tensor * rm_pred_buf = nullptr;  // {1024, 2T} TaylorSeer residual, uploaded on a hit
-    std::vector<float> h_rm[2], h_rm_prev[2], h_rm_delta[2];
+    std::vector<float> h_rm, h_rm_prev, h_rm_delta;   // fused {kHidden, 2T} TaylorSeer state
     std::vector<float> h_rm_comb;         // {1024*2T} lane-stacked residual for a hit
     // Host copy of the reference mel prefix. Uploaded before every sample()
     // run: it is a graph *leaf* input, and relying on it surviving from
     // prepare() proved fragile once a second graph was allocated.
     std::vector<float> ref_mel_host;
-    std::vector<float> xin_host;          // {128, NF} assembled on the host
     int64_t anchor_step = -1, prev_anchor_step = -1;
     bool    anchor_valid = false;
     int64_t continuous = 0;
@@ -290,7 +292,7 @@ struct Dit::Impl {
     // vector (bias terms survive SiLU). Compute it once.
     void compute_uncond_vec();
     GraphHandles build_graph(GraphMode mode, int64_t fn_blocks);
-    std::vector<float> make_xin(const std::vector<float> & latent) const;
+    void fill_xin(const std::vector<float> & latent, std::vector<float> & out) const;
     void reset_cache();
 };
 
@@ -607,11 +609,13 @@ void Dit::prepare(const std::vector<float> & cond, int64_t prompt_frames, int64_
         if (s.opt.cache) {
             const size_t span = static_cast<size_t>(2 * T) * static_cast<size_t>(kHidden);
             s.h_rm_comb.assign(span, 0.0f);
-            for (int l = 0; l < 2; ++l) {
-                s.h_rm[l].assign(span, 0.0f);
-                s.h_rm_prev[l].assign(span, 0.0f);
-                s.h_rm_delta[l].assign(span, 0.0f);
-            }
+            // One buffer for the fused {kHidden, 2T} residual, not one per lane:
+            // the two lanes were always written with identical data and only
+            // differed by a base offset, so the per-lane pair doubled the
+            // per-full-step update for nothing.
+            s.h_rm.assign(span, 0.0f);
+            s.h_rm_prev.assign(span, 0.0f);
+            s.h_rm_delta.assign(span, 0.0f);
             // rm_pred_buf must be zeroed: the first cached step needs a
             // defined value, and 0 * garbage would otherwise leak in.
             {
@@ -641,21 +645,24 @@ void Dit::prepare(const std::vector<float> & cond, int64_t prompt_frames, int64_
     s.ref_mel_host = ref_mel;
 }
 
-// Assemble the {kMelDim, NF} mel input on the host. `latent` is {L, kMelDim}
-// row-major. The zero prefix of lane 1 is left untouched (the buffer is
-// zero-initialised and never written there).
-std::vector<float> Dit::Impl::make_xin(const std::vector<float> & latent) const {
+// Assemble the {kMelDim, 2T} mel input into `out`. `latent` is {L, kMelDim}
+// row-major. `out` is sized and seeded once (reference prefix + the zero
+// prefix of lane 1); per step only the two latent halves are rewritten, which
+// avoids re-zeroing 2.9 MB on every step.
+void Dit::Impl::fill_xin(const std::vector<float> & latent, std::vector<float> & out) const {
     const int64_t T = total, L = target_frames, P = prompt_frames;
-    std::vector<float> xb(static_cast<size_t>(2 * T) * kMelDim, 0.0f);
-    if (!ref_mel_host.empty())
-        std::memcpy(xb.data(), ref_mel_host.data(), ref_mel_host.size() * sizeof(float));
+    const size_t need = static_cast<size_t>(2 * T) * kMelDim;
+    if (out.size() != need) {
+        out.assign(need, 0.0f);
+        if (!ref_mel_host.empty())
+            std::memcpy(out.data(), ref_mel_host.data(), ref_mel_host.size() * sizeof(float));
+    }
     for (int64_t c = 0; c < L; ++c) {
-        std::memcpy(&xb[static_cast<size_t>(P + c) * kMelDim],
+        std::memcpy(&out[static_cast<size_t>(P + c) * kMelDim],
                     &latent[static_cast<size_t>(c) * kMelDim], kMelDim * sizeof(float));
-        std::memcpy(&xb[static_cast<size_t>(T + P + c) * kMelDim],
+        std::memcpy(&out[static_cast<size_t>(T + P + c) * kMelDim],
                     &latent[static_cast<size_t>(c) * kMelDim], kMelDim * sizeof(float));
     }
-    return xb;
 }
 
 std::vector<float> Dit::velocity(const std::vector<float> & latent, float t, int lane) {
@@ -666,7 +673,8 @@ std::vector<float> Dit::velocity(const std::vector<float> & latent, float t, int
     if (!s.g_full.graph) throw std::runtime_error("svs: dit not prepared");
 
     const auto feats = timestep_features(t, kHidden);
-    const auto xin = s.make_xin(latent);
+    std::vector<float> xin;
+    s.fill_xin(latent, xin);
     ggml_backend_tensor_set(s.g_full.xin, xin.data(), 0, xin.size() * sizeof(float));
     ggml_backend_tensor_set(s.g_full.t, feats.data(), 0, feats.size() * sizeof(float));
     if (ggml_backend_graph_compute(s.backend, s.g_full.graph) != GGML_STATUS_SUCCESS)
@@ -694,6 +702,8 @@ std::vector<float> Dit::sample(const std::vector<float> & noise, DitStats * stat
     const int64_t last = s.opt.steps - 1;
 
     std::vector<float> xt = noise;
+    // Reused across steps: fill_xin only rewrites the latent halves.
+    std::vector<float> xin;
     std::vector<float> pred(lane * 2);
     std::vector<float> rm_host(use_cache ? span : 0);
     // Velocity of the previous step's positive lane, for the hit/miss metric.
@@ -704,6 +714,15 @@ std::vector<float> Dit::sample(const std::vector<float> & noise, DitStats * stat
     double accum = 0.0;
     // Decided at the end of the previous step: exactly ONE graph runs per step.
     bool want_cached = false;
+    // ---- per-phase timing (SVS_STEP_PROF) ----
+    // Split a step into host prep (mel assembly + uploads), GPU compute,
+    // downloads, and the TaylorSeer bookkeeping, to find where the ~0.3 s of a
+    // cached step goes when its graph only covers fn=2 of 22 layers.
+    double pf[4] = {0.0, 0.0, 0.0, 0.0};
+    const auto clk = [] { return std::chrono::steady_clock::now(); };
+    const auto el = [](auto a, auto b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
     // ---- Uncond reuse (from gsv.cpp) ----
     // On odd steps the negative CFG branch is skipped: reuse the last computed
     // one (ur=1) or extrapolate linearly, neg[k] = 2*neg[k-1] - neg[k-2] (ur=2).
@@ -747,7 +766,7 @@ std::vector<float> Dit::sample(const std::vector<float> & noise, DitStats * stat
 
         if (!do_neg) {
             // ---- positive-only step: lane 0 through all layers, neg reused ----
-            const auto xin = s.make_xin(xt);
+            s.fill_xin(xt, xin);
             ggml_backend_tensor_set(s.g_pos.xin, xin.data(), 0, static_cast<size_t>(T) * kMelDim * sizeof(float));
             ggml_backend_tensor_set(s.g_pos.t, feats.data(), 0, feats.size() * sizeof(float));
             if (ggml_backend_graph_compute(s.backend, s.g_pos.graph) != GGML_STATUS_SUCCESS)
@@ -758,7 +777,7 @@ std::vector<float> Dit::sample(const std::vector<float> & noise, DitStats * stat
             if (std::getenv("SVS_CHECK_POS")) {
                 // Debug: the pos graph must reproduce lane 0 of the full graph.
                 std::vector<float> full(lane * 2);
-                const auto xin = s.make_xin(xt);
+                s.fill_xin(xt, xin);
             ggml_backend_tensor_set(s.g_full.xin, xin.data(), 0, xin.size() * sizeof(float));
                 ggml_backend_tensor_set(s.g_full.t, feats.data(), 0, feats.size() * sizeof(float));
                 if (ggml_backend_graph_compute(s.backend, s.g_full.graph) == GGML_STATUS_SUCCESS)
@@ -804,29 +823,43 @@ std::vector<float> Dit::sample(const std::vector<float> & noise, DitStats * stat
         } else if (use_cache && allow) {
             // ---- cached step: embed + Fn + TaylorSeer residual + head ----
             const float k = static_cast<float>(step - s.anchor_step);
+            auto t_a = clk();
             for (int l = 0; l < 2; ++l) {
                 const size_t base = static_cast<size_t>(l) * static_cast<size_t>(T) *
                                     static_cast<size_t>(kHidden);
                 const size_t n = static_cast<size_t>(T) * static_cast<size_t>(kHidden);
                 for (size_t i = 0; i < n; ++i)
-                    s.h_rm_comb[base + i] = s.h_rm[l][base + i] + k * s.h_rm_delta[l][base + i];
+                    s.h_rm_comb[base + i] = s.h_rm[base + i] + k * s.h_rm_delta[base + i];
             }
+            auto t_b = clk();
             ggml_backend_tensor_set(s.rm_pred_buf, s.h_rm_comb.data(), 0, span * sizeof(float));
-            const auto xin = s.make_xin(xt);
+            s.fill_xin(xt, xin);
             ggml_backend_tensor_set(s.g_cached.xin, xin.data(), 0, xin.size() * sizeof(float));
             ggml_backend_tensor_set(s.g_cached.t, feats.data(), 0, feats.size() * sizeof(float));
+            auto t_c = clk();
             if (ggml_backend_graph_compute(s.backend, s.g_cached.graph) != GGML_STATUS_SUCCESS)
                 throw std::runtime_error("svs: dit cached step failed");
+            auto t_d = clk();
             ggml_backend_tensor_get(s.g_cached.pred, pred.data(), 0, pred.size() * sizeof(float));
+            pf[0] += el(t_a, t_b);   // TaylorSeer combine
+            pf[1] += el(t_b, t_c);   // mel assembly + uploads
+            pf[2] += el(t_c, t_d);   // GPU compute
+            pf[3] += el(t_d, clk());  // pred download
             ++s.continuous;
         } else {
             // ---- full step ----
-            const auto xin = s.make_xin(xt);
+            auto t_a = clk();
+            s.fill_xin(xt, xin);
             ggml_backend_tensor_set(s.g_full.xin, xin.data(), 0, xin.size() * sizeof(float));
             ggml_backend_tensor_set(s.g_full.t, feats.data(), 0, feats.size() * sizeof(float));
+            auto t_b = clk();
             if (ggml_backend_graph_compute(s.backend, s.g_full.graph) != GGML_STATUS_SUCCESS)
                 throw std::runtime_error("svs: dit full step failed");
+            auto t_c = clk();
             ggml_backend_tensor_get(s.g_full.pred, pred.data(), 0, pred.size() * sizeof(float));
+            pf[1] += el(t_a, t_b);   // mel assembly + uploads
+            pf[2] += el(t_b, t_c);   // GPU compute
+            pf[3] += el(t_c, clk());  // pred download
 
             // Remember the negative branch for the next reuse step.
             if (reuse_on) {
@@ -840,17 +873,16 @@ std::vector<float> Dit::sample(const std::vector<float> & noise, DitStats * stat
                 accum = 0.0;
                 // Refresh the TaylorSeer anchors: rm = hm - hf, with the
                 // first-order derivative taken over the full-step gap.
+                auto t_r0 = clk();
                 ggml_backend_tensor_get(s.g_full.rm_out, rm_host.data(), 0, span * sizeof(float));
                 const int64_t gap = (s.prev_anchor_step >= 0) ? (step - s.prev_anchor_step) : 0;
-                for (int l = 0; l < 2; ++l) {
-                    s.h_rm_prev[l] = s.h_rm[l];
-                    for (size_t i = 0; i < span; ++i) {
-                        s.h_rm[l][i] = rm_host[i];
-                        s.h_rm_delta[l][i] = (gap > 0)
-                            ? (rm_host[i] - s.h_rm_prev[l][i]) / static_cast<float>(gap)
-                            : 0.0f;
-                    }
+                const float inv_gap = gap > 0 ? 1.0f / static_cast<float>(gap) : 0.0f;
+                s.h_rm_prev = s.h_rm;
+                for (size_t i = 0; i < span; ++i) {
+                    s.h_rm[i] = rm_host[i];
+                    s.h_rm_delta[i] = (rm_host[i] - s.h_rm_prev[i]) * inv_gap;
                 }
+                pf[0] += el(t_r0, clk());   // rm download + TaylorSeer update
                 s.prev_anchor_step = s.anchor_step;
                 s.anchor_step = step;
                 s.anchor_valid = true;
@@ -945,6 +977,13 @@ std::vector<float> Dit::sample(const std::vector<float> & noise, DitStats * stat
             FILE * f = std::fopen(file.c_str(), "wb");
             if (f) { std::fwrite(xt.data(), 4, xt.size(), f); std::fclose(f); }
         }
+    }
+    if (std::getenv("SVS_STEP_PROF")) {
+        const double tot = pf[0] + pf[1] + pf[2] + pf[3];
+        std::fprintf(stderr,
+            "[step-prof] taylor+rm=%.1f prep=%.1f compute=%.1f download=%.1f ms"
+            " (sum %.1f over %lld steps)\n",
+            pf[0], pf[1], pf[2], pf[3], tot, (long long) s.opt.steps);
     }
     return xt;
 }
