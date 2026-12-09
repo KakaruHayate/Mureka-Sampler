@@ -3,7 +3,10 @@
 
 #include "ggml-backend.h"
 
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -128,15 +131,19 @@ std::vector<float> Vocos::decode(const std::vector<float> & mel, int64_t frames,
     if (static_cast<int64_t>(mel.size()) != frames * kNumMels)
         throw std::runtime_error("svs: vocos mel size mismatch");
     s.probe = probe != nullptr;
+    const auto t0 = std::chrono::steady_clock::now();
     s.build(frames);
+    const auto t1 = std::chrono::steady_clock::now();
 
     ggml_backend_tensor_set(s.in, mel.data(), 0, mel.size() * sizeof(float));
     if (ggml_backend_graph_compute(s.backend, s.graph) != GGML_STATUS_SUCCESS)
         throw std::runtime_error("svs: vocos compute failed");
+    const auto t2 = std::chrono::steady_clock::now();
 
     const int64_t bins = kNFft / 2 + 1;      // 961
     std::vector<float> spec(static_cast<size_t>(frames) * 2 * bins);
     ggml_backend_tensor_get(s.out, spec.data(), 0, spec.size() * sizeof(float));
+    const auto t3 = std::chrono::steady_clock::now();
     if (spec_out) *spec_out = spec;
     if (probe) {
         const size_t n = static_cast<size_t>(frames) * kHidden;
@@ -169,10 +176,16 @@ std::vector<float> Vocos::decode(const std::vector<float> & mel, int64_t frames,
     }
     std::vector<float> env(static_cast<size_t>(total), 0.0f);
 
-    // inverse real FFT of n=1920 = 2^7 * 15. Use a direct O(n log n) split:
-    // precompute a 1920-point inverse DFT via two-stage mixed radix.
+    // inverse real FFT of n = 1920 = 128 * 15. Cooley-Tukey, decimation in time
+    // with stride Q:
+    //   in = i*Q + q,  out = k*P + p
+    //   A[q][p] = sum_i x[i*Q+q] W_P^{i p}                 (P-point IFFT)
+    //   X[k*P+p] = sum_q A[q][p] * W_n^{q p} * W_Q^{q k}    (twiddle + Q-point DFT)
+    // The twiddles are precomputed into flat tables so the hot loop contains no
+    // modulo and reads sequentially along p. The previous version evaluated
+    // `(q*(k*P+p)) % n` on every one of ~73M complex MACs and took 81% of the
+    // whole Vocos stage.
     std::vector<float> re(static_cast<size_t>(n)), im(static_cast<size_t>(n));
-    // twiddles for the 1920-point inverse transform (radix-2 on 128 + 15)
     const int P = 128, Q = n / P;
     std::vector<float> wr(static_cast<size_t>(n)), wi(static_cast<size_t>(n));
     for (int i = 0; i < n; ++i) {
@@ -180,52 +193,89 @@ std::vector<float> Vocos::decode(const std::vector<float> & mel, int64_t frames,
         wr[static_cast<size_t>(i)] = std::cos(ang);
         wi[static_cast<size_t>(i)] = std::sin(ang);
     }
-
-    auto ifft_inplace = [&](std::vector<float> & xr, std::vector<float> & xi) {
-        // iterative radix-2 on the 128-point sub-blocks, then a direct 15-way combine
-        std::vector<float> ar(static_cast<size_t>(n)), ai(static_cast<size_t>(n));
-        // stage 1: 15 blocks of 128-point inverse FFT (bit reversal + butterflies)
+    // t1[q][p] = W_n^{q p}   (q*p < Q*P == n, so no reduction needed)
+    std::vector<float> t1r(static_cast<size_t>(Q) * P), t1i(static_cast<size_t>(Q) * P);
+    for (int q = 0; q < Q; ++q)
+        for (int p = 0; p < P; ++p) {
+            const size_t idx = static_cast<size_t>(q) * P + static_cast<size_t>(p);
+            const size_t e = static_cast<size_t>(q) * static_cast<size_t>(p);
+            t1r[idx] = wr[e];
+            t1i[idx] = wi[e];
+        }
+    // t2[k][q] = W_Q^{q k} = W_n^{(q k mod Q) * P}, stored k-major
+    std::vector<float> t2r(static_cast<size_t>(Q) * Q), t2i(static_cast<size_t>(Q) * Q);
+    for (int k = 0; k < Q; ++k)
         for (int q = 0; q < Q; ++q) {
-            std::vector<float> br(static_cast<size_t>(P)), bi(static_cast<size_t>(P));
-            for (int i = 0; i < P; ++i) { br[static_cast<size_t>(i)] = xr[static_cast<size_t>(q + i * Q)]; bi[static_cast<size_t>(i)] = xi[static_cast<size_t>(q + i * Q)]; }
-            // radix-2 inverse FFT
+            const size_t idx = static_cast<size_t>(k) * Q + static_cast<size_t>(q);
+            const size_t e = static_cast<size_t>(q * k % Q) * P;
+            t2r[idx] = wr[e];
+            t2i[idx] = wi[e];
+        }
+    // Scratch, reused across frames (was allocated inside the per-frame lambda).
+    std::vector<float> Ar(static_cast<size_t>(Q) * P), Ai(static_cast<size_t>(Q) * P);
+    std::vector<float> Tr(static_cast<size_t>(Q) * P), Ti(static_cast<size_t>(Q) * P);
+    std::vector<float> br(static_cast<size_t>(P)), bi(static_cast<size_t>(P));
+    const float inv_n = 1.0f / static_cast<float>(n);
+
+    const auto ifft_inplace = [&](std::vector<float> & xr, std::vector<float> & xi) {
+        // stage 1: Q blocks of P-point inverse FFT
+        for (int q = 0; q < Q; ++q) {
+            for (int i = 0; i < P; ++i) {
+                br[static_cast<size_t>(i)] = xr[static_cast<size_t>(q) + static_cast<size_t>(i) * Q];
+                bi[static_cast<size_t>(i)] = xi[static_cast<size_t>(q) + static_cast<size_t>(i) * Q];
+            }
             for (int i = 1, j = 0; i < P; ++i) {
                 int bit = P >> 1;
                 for (; j & bit; bit >>= 1) j ^= bit;
                 j ^= bit;
-                if (i < j) { std::swap(br[static_cast<size_t>(i)], br[static_cast<size_t>(j)]); std::swap(bi[static_cast<size_t>(i)], bi[static_cast<size_t>(j)]); }
+                if (i < j) {
+                    std::swap(br[static_cast<size_t>(i)], br[static_cast<size_t>(j)]);
+                    std::swap(bi[static_cast<size_t>(i)], bi[static_cast<size_t>(j)]);
+                }
             }
             for (int len = 2; len <= P; len <<= 1) {
                 const int half = len / 2;
+                const int step = n / len;
                 for (int i = 0; i < P; i += len) {
                     for (int k = 0; k < half; ++k) {
-                        const int tw = k * (n / len);
-                        const float c = wr[static_cast<size_t>(tw)], s = wi[static_cast<size_t>(tw)];
-                        const float ur = br[static_cast<size_t>(i + k)], ui = bi[static_cast<size_t>(i + k)];
-                        const float vr = br[static_cast<size_t>(i + k + half)] * c - bi[static_cast<size_t>(i + k + half)] * s;
-                        const float vi = br[static_cast<size_t>(i + k + half)] * s + bi[static_cast<size_t>(i + k + half)] * c;
-                        br[static_cast<size_t>(i + k)] = ur + vr; bi[static_cast<size_t>(i + k)] = ui + vi;
-                        br[static_cast<size_t>(i + k + half)] = ur - vr; bi[static_cast<size_t>(i + k + half)] = ui - vi;
+                        const size_t tw = static_cast<size_t>(k * step);
+                        const float c = wr[tw], s = wi[tw];
+                        const size_t a = static_cast<size_t>(i + k), b = a + static_cast<size_t>(half);
+                        const float ur = br[a], ui = bi[a];
+                        const float vr = br[b] * c - bi[b] * s;
+                        const float vi = br[b] * s + bi[b] * c;
+                        br[a] = ur + vr; bi[a] = ui + vi;
+                        br[b] = ur - vr; bi[b] = ui - vi;
                     }
                 }
             }
-            for (int i = 0; i < P; ++i) { ar[static_cast<size_t>(q) * P + static_cast<size_t>(i)] = br[static_cast<size_t>(i)]; ai[static_cast<size_t>(q) * P + static_cast<size_t>(i)] = bi[static_cast<size_t>(i)]; }
-        }
-        // stage 2: combine with the 15-point structure
-        for (int k = 0; k < Q; ++k) {
-            for (int p = 0; p < P; ++p) {
-                float sr = 0.0f, si = 0.0f;
-                for (int q = 0; q < Q; ++q) {
-                    const int idx = (q * (k * P + p)) % n;
-                    const float c = wr[static_cast<size_t>(idx)], s = wi[static_cast<size_t>(idx)];
-                    const float ar_ = ar[static_cast<size_t>(q) * P + static_cast<size_t>(p)];
-                    const float ai_ = ai[static_cast<size_t>(q) * P + static_cast<size_t>(p)];
-                    sr += ar_ * c - ai_ * s;
-                    si += ar_ * s + ai_ * c;
-                }
-                xr[static_cast<size_t>(k * P + p)] = sr / static_cast<float>(n);
-                xi[static_cast<size_t>(k * P + p)] = si / static_cast<float>(n);
+            for (int i = 0; i < P; ++i) {
+                const size_t d = static_cast<size_t>(q) * P + static_cast<size_t>(i);
+                Ar[d] = br[static_cast<size_t>(i)];
+                Ai[d] = bi[static_cast<size_t>(i)];
             }
+        }
+        // twiddle by W_n^{q p}
+        for (size_t i = 0; i < static_cast<size_t>(Q) * P; ++i) {
+            Tr[i] = Ar[i] * t1r[i] - Ai[i] * t1i[i];
+            Ti[i] = Ar[i] * t1i[i] + Ai[i] * t1r[i];
+        }
+        // stage 2: Q-point DFT over q, inner loop contiguous along p
+        for (int k = 0; k < Q; ++k) {
+            float * orow = &xr[static_cast<size_t>(k) * P];
+            float * oim  = &xi[static_cast<size_t>(k) * P];
+            for (int p = 0; p < P; ++p) { orow[p] = 0.0f; oim[p] = 0.0f; }
+            for (int q = 0; q < Q; ++q) {
+                const float c = t2r[static_cast<size_t>(k) * Q + static_cast<size_t>(q)];
+                const float s = t2i[static_cast<size_t>(k) * Q + static_cast<size_t>(q)];
+                const float * tr = &Tr[static_cast<size_t>(q) * P];
+                const float * ti = &Ti[static_cast<size_t>(q) * P];
+                for (int p = 0; p < P; ++p) {
+                    orow[p] += tr[p] * c - ti[p] * s;
+                    oim[p]  += tr[p] * s + ti[p] * c;
+                }
+            }
+            for (int p = 0; p < P; ++p) { orow[p] *= inv_n; oim[p] *= inv_n; }
         }
     };
 
@@ -263,6 +313,14 @@ std::vector<float> Vocos::decode(const std::vector<float> & mel, int64_t frames,
     std::vector<float> out(audio.begin() + n / 2, audio.end() - n / 2);
     if (static_cast<int64_t>(out.size()) >= hop)
         out.resize(out.size() - static_cast<size_t>(hop));
+    if (std::getenv("SVS_VOCOS_PROF")) {
+        const auto ms = [](auto a, auto b) {
+            return std::chrono::duration<double, std::milli>(b - a).count();
+        };
+        const auto t4 = std::chrono::steady_clock::now();
+        std::fprintf(stderr, "[vocos-prof] build=%.1f compute=%.1f spec_get=%.1f istft=%.1f ms\n",
+                     ms(t0, t1), ms(t1, t2), ms(t2, t3), ms(t3, t4));
+    }
     return out;
 }
 
