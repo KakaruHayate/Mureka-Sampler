@@ -77,8 +77,7 @@ python tools/repack_svsw.py --fuse-qkv models/old.gu.bin models/old.guq.bin
 | 配置 | 耗时 |
 |---|---|
 | DiT denoise（基线，32 步，F16） | ~15 s |
-| DiT denoise + DBCache（默认 accum=0.10） | **~7.6–7.8 s**（59.4% 命中，mel cosine 0.99942）|
-| Vocos | ~0.5 s |
+| DiT denoise + DBCache（默认 accum=0.10） | **~7.6–7.8 s**（59.4% 命中，mel cosine 0.99942）|| Vocos | ~0.5 s |
 
 attention 的 k/v 已改为 F16（后端有 f32-q / f16-kv 的 tensor core 路径），
 FA 吞吐 4420 → 19370 GFLOPS，单步从 302 ms 降到 62 ms；用 `--no-f16-attn` 可退回 F32。
@@ -194,6 +193,12 @@ coopmat2 matmul 本身，属 upstream 范畴。
 | `0001-rope-workgroup-occupancy.patch` | Vulkan rope shader 的 workgroup 从 `(1,256)` 改成 `(32,8)`，x/y 角色互换（x=pair、y=row）| rope 605 → 128 µs/次（**4.7×**），约 21 ms/步 |
 
 未打补丁时 CMake 会在 configure 阶段给出 WARNING（仍能构建，只是 rope 慢）。
+
+## Benchmark
+
+与 PyTorch(fp16) 官方实现的端到端对比（官方 example，32 步，cfg 3）：稳态 **7.34× 实时**
+vs torch **2.03×**，显存 4264 MB vs 5911 MB，加载 2.0 s vs 26.1 s。完整数据、分阶段
+耗时、复现命令见 [BENCHMARK.md](BENCHMARK.md)。
 
 详见 [NOTES.md](NOTES.md)，其中记录了 20 条实现坑、图优化分析、以及 DBCache
 与本次 coopmat2 排查的完整实测数据。
