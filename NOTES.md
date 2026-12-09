@@ -1,0 +1,245 @@
+# SoulX-Singer SVS runtime — 实现笔记
+
+## 环境与版本
+
+| 项 | 值 |
+|---|---|
+| ggml | **v0.19.0** @ `30bf8685ed4eb0a47f2b06229543327749904150` |
+| GPU | RTX 2070 8GB |
+| Vulkan | SDK 1.4.363, instance 1.4.362 |
+| 工具链 | MSVC 14.50.35717 (BuildTools), CMake 4.4.3, Ninja（VS 自带） |
+| 权重 | `J:\SoulX-Singer-main\pretrained_models\SoulX-Singer\model.pt` (2.82 GB, FP32) |
+
+Vulkan 能力：`fp16: 1 | bf16: 1 | int dot: 1 | matrix cores: NV_coopmat2v`
+（早期判断修正：Turing 上的 Vulkan 确有 coopmat2 路径。）
+
+后端名是 **`Vulkan0`**（不是 `vulkan`）。
+
+---
+
+## 对拍结果（Vulkan，与 Python 参考对比）
+
+| 阶段 | cosine | max_abs |
+|---|---|---|
+| reference_mel | **1.00000000** | 1.55e-4 |
+| conditioning (preflow+f0) | **0.99999960** | 1.33e-2 |
+| vel_cond (`--steps 2`) | **0.99999586** | 2.4e-2 |
+| vel_uncond (`--steps 2`) | **0.99999279** | 4.4e-2 |
+| vocos_spec | **0.99997193** | 4.5e0 |
+| waveform (iSTFT) | **0.99992666** | 1.53e-1 |
+
+`--stage velocity` 的 `t` 由 `--steps` 决定（`t = 0.5/steps`）。参考文件
+`vel_*_0.npy` 是按 `--vel-steps 2` 生成的，所以对拍时必须传 `--steps 2`，
+否则 cosine 只有 0.83（这是 t 不匹配，不是回归）。
+
+---
+
+## 性能
+
+| 阶段 | 时间 |
+|---|---|
+| 模型加载 (2.8 GB) | 3.7–8.8 s |
+| DiT 32 步 denoise | 24–35 s（运行间有波动） |
+| Vocos 声码 | 2.3 s |
+| DiT arena (flash attn) | 296 MiB |
+| DiT arena (显式 attn) | 2126 MiB |
+
+---
+
+## 关键坑（按踩到的顺序）
+
+### 1. `std::ftell` 在 >2 GB 文件上返回 -1
+MSVC 的 `long` 是 32 位。必须用 `_fseeki64` / `_ftelli64`。
+
+### 2. `ggml_init({64<<20, nullptr, true})` 大括号初始化会绑错字段
+`true` 被绑到 `mem_buffer` 而不是 `no_alloc`，导致 `ggml_can_mul_mat` 断言。
+必须显式用 `ggml_init_params`。
+
+### 3. `ggml_conv_1d` 不支持 depthwise
+`GGML_ASSERT(b->ne[1] == a->ne[1])`。要用 `ggml_conv_1d_dw`。
+
+### 4. `ggml_conv_1d` 输出是 `{OL, OC, N}`
+bias 要 reshape 成 `{1, C}`，不是 `{C, 1}`。
+
+### 5. `ggml_sum_rows` / `ggml_mean` 归约 ne0
+GRN 要沿 note 轴，必须先 transpose。
+
+### 6. `ggml_gelu` 是 tanh 近似
+参考用精确 erf，要用 `ggml_gelu_erf`。
+
+### 7. `ggml_soft_max_ext` 的 mask 约束
+`mask->ne[0] == a->ne[0]` 且 `mask->ne[1] >= a->ne[1]`。
+
+### 8. 显式 attention 的轴序
+```
+kp = permute(k,0,2,1,3); qp = permute(q,0,2,1,3)
+kq = mul_mat(kp,qp); softmax
+vt = permute(v,1,2,0,3); kqv = mul_mat(vt,kq)
+out = permute(kqv,0,2,1,3)
+```
+
+### 9. preflow 必须 prompt / target 分段跑
+深度卷积沿 note 轴，拼接后跑会让卷积看到跨界上下文。
+
+### 10. uncond 分支的 cond 不是 0
+参考喂 `zeros_like(cond)`，但模型内部仍跑 `cond_mlp`，所以负分支用的是
+`cond_mlp(0)` —— 一个非零常量（bias 经 SiLU 存活）。必须单独算
+（`compute_uncond_vec`）。
+
+### 11. npy 的 Fortran / C order 必须分别处理
+`np.save` 对转置数组写 `fortran_order: True`。加载器必须读 header 判断，
+不能无条件转置（本项目 `mel.npy` 恰好是 C-order）。
+
+### 12. Vocos 的 LayerNorm 必须在 `{1024, T}` 上做
+`ggml_conv_1d` 输出是 `{T, OC}`，要先 transpose 成 `{OC, T}` 再 `ggml_norm`。
+
+### 13. `np.rint` / `np.round` 是银行家舍入
+`mel2note` 必须显式 round-half-to-even，否则 9 + 27 个位置偏移 1 帧。
+
+### 14. Python 内置 `sum()` 用补偿求和
+朴素累加会差一帧（2547 vs 2548）。参考侧要用 Neumaier 补偿。
+
+### 15. `ggml_flash_attn_ext` 要求 mask 是 F16
+`GGML_ASSERT(mask->type == GGML_TYPE_F16)`。
+
+### 16. `ggml_flash_attn_ext` 的输出已经是 `{hd, heads, N, 1}`
+`result->ne = {v->ne[0], q->ne[2], q->ne[1], q->ne[3]}`。**不要再 permute**，
+多一次 permute 会让 cosine 掉到 0.015。
+
+### 17. `ggml_cpy` 的结果是目标张量的视图
+`ggml_view_tensor(ctx, b)` —— 跨图交接不可靠。不要用它做图间数据传递。
+
+### 18. 共享一个 gallocr 给多张图不安全
+每次 `alloc_graph` 会重映射 buffer，让先前分配的图的张量地址失效。每张图
+各自一个 gallocr。（flash attention 让单图 arena 只有 ~300 MiB，够用。）
+
+### 19. **`ggml_scale(未初始化张量, 0.0f)` 不是零**
+`0 * NaN/Inf = NaN/Inf`。用 `ggml_new_tensor` 建的张量是未初始化的 arena
+内存，乘 0 会保留垃圾。必须从**已初始化的张量**派生零：
+
+```cpp
+// 错误
+auto z = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kHidden, 1), 0.0f);
+// 正确
+auto z = ggml_scale(ctx, ggml_reshape_2d(ctx, bias_tensor, kHidden, 1), 0.0f);
+```
+
+本项目踩了两处：负向 lane 的 zeros 前缀、`cond_mlp(0)` 的输入。
+
+### 20. **arena 布局会影响数值结果**
+给图**有条件地**增加输出张量、或在 `ctx_io` 里**有条件地**多分配一个 tensor，
+都会改变 arena 布局，进而让结果产生可观差异（本项目曾因此让「0 命中的缓存
+路径」与基线偏离到 cosine 0.87）。
+
+规避方法：让不同模式构建出**完全相同**的图和 `ctx_io`（该加的
+`ggml_set_output` / persistent tensor 就无条件加上），再在 host 侧决定是否
+使用。代价是默认路径多一个 `{1024, 2T}` 输出（约 23 MB）。
+
+---
+
+## 图优化缺口（用户关注点）
+
+### 缺口 ①：`cond_mlp` 每步重算
+audio.cpp 的 `dit.cpp:479-481` 把它编进每步的图，但 32 步中完全不变：
+```
+每步浪费 ≈ 103 GFLOP  → 32 步 ≈ 3.3 TFLOP（占 DiT 总量 2.7%）
+```
+**本实现**：只在 `prepare()` 算一次，存进 persistent tensor `cond_proj`。
+
+### 缺口 ②：44 个 AdaRMSNorm scale 投影
+22 层 × 2 个 1024×1024 GEMM/步。**本实现**打包成单个
+`{1024, 45056}` modulation bank，per-step 只需 1 次 GEMM。
+这是 DiT 2 步从 25.2 s → 6.6 s 的主要来源。
+
+### 不属于缺口（确实每步变化，必须重算）
+- timestep embedding（依赖 t）
+- 各层 AdaRMSNorm scale 的应用（依赖 t）
+- Fn / Mn / Bn block（依赖 xt）
+
+---
+
+## DBCache（FnB0 + TaylorSeer 一阶）
+
+### 最终设计
+
+每步**只跑一张图**：
+
+| 图 | 内容 | 时机 |
+|---|---|---|
+| `g_full` | embed → 22 层 → head，额外输出 `rm = hm - hf` | 未命中步 |
+| `g_cached` | embed → 前 `fn` 层 → `h += rm_pred` → head | 命中步 |
+
+`fn_blocks = 2`（Fn）。Bn = 0，所以没有尾部固定块。
+
+**命中判定是延迟一步的**，基于上一步的 velocity 变化率：
+```
+d = Σ|v_n - v_{n-1}| / Σ|v_{n-1}|    （两个 CFG lane 都要 < 阈值）
+```
+之所以延迟：早期的设计是每步先跑一张 `g_fn` 探针图再跑主图，但**同一设备上
+连续计算两张图会互相干扰**（0 命中时仍偏离基线 4.9）。改成每步一张图后
+该问题消失。
+
+**锚点全在 host 侧**：只在命中步与设备交换 `rm_pred`（23.5 MB），避免任何
+`ggml_cpy` 跨图传递。
+
+TaylorSeer 一阶：`rm_pred(lane l) = rm_anchor[l] + k * rm_delta[l]`，
+`k = step - anchor_step`，`rm_delta` 仅在 full 步更新（除以 full 步间隔）。
+
+### 已验证的等价性
+
+| 检查 | 结果 |
+|---|---|
+| 8 步，0 命中 vs 基线（flash） | cosine **0.99997085**，max 0.103 |
+| 8 步，0 命中 vs 基线（显式 attention） | cosine 0.99938810，max 4.04 |
+| 基线自身噪声底（flash，8 步） | cosine **0.99882215**，max 1.04 |
+| 基线自身噪声底（显式，8 步） | cosine **0.99997318**，max 0.082 |
+
+即：flash 下 0 命中的缓存路径**优于基线自身的运行间噪声**。
+
+### 质量 / 速度权衡（32 步，T=2869 / L=2548）
+
+波形 cosine 以**基线自身两次运行的 0.748355** 为噪声底参照。
+
+| 阈值 | 命中率 | 耗时 | mel cosine | 波形 cosine |
+|---|---|---|---|---|
+| 基线 | — | 33.7–34.7 s | — | 0.7484（噪声底）|
+| **0.06（默认）** | 31% | **25.2 s（1.35×）** | 0.9985 | **0.7299** |
+| 0.05 | 18.8% | 29.9 s | 0.9997 | 0.7389 |
+| 0.10 | 46.9% | 22.9 s | 0.9833 | — |
+| 0.20 | 62.5% | 17.1 s（2.2×） | 0.9938 | 0.5740 |
+
+`max_continuous_cached = 3` 是 0.20 及以上的瓶颈（0.35 命中率与 0.20 相同）。
+放宽到 5 只多 6% 命中且质量略降，不值得。
+
+**默认 0.06**：质量基本不劣于运行间噪声，1.35× 加速。
+
+### 用法
+
+```powershell
+--cache                     启用（默认关闭）
+--cache-fn 2                跳过的 block 数（Fn 之后的层）
+--cache-warmup 4            前 N 步强制全量
+--cache-threshold 0.06      velocity 变化率阈值
+--cache-max-cont 3          连续命中上限
+--explicit-attn             用显式 attention（慢、占 2.1 GB，但确定性好）
+```
+
+---
+
+## 已知问题
+
+### 1. flash attention 在 Vulkan 上不确定
+同一条命令跑两次（8 步）：
+- flash：cosine **0.99882215**，max 1.04
+- 显式 attention：cosine **0.99997318**，max 0.082
+
+所以运行间波动的来源是 `ggml_flash_attn_ext`（怀疑 split-K 归约顺序）。
+32 步整条流水线的波形 cosine 只有 **0.748** —— 这是当前最大的质量隐患，
+优先级高于缓存调参。
+
+可用 `--explicit-attn` 规避（但 2.1 GB arena 会导致缓存模式 OOM，因为要
+两张图）。
+
+### 2. 图形尺寸依赖 T
+图在 `prepare()` 里按 `total = prompt + target` 帧数构建，换长度需要重建
+（会自动处理，但会有一次构建开销）。

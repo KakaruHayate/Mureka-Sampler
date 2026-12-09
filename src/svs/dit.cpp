@@ -1,0 +1,707 @@
+// SoulX-Singer SVS runtime -- DiT implementation.
+//
+// CFG lane layout: both lanes are fused into ONE sequence of 2T tokens so a
+// single graph computes both branches.
+//   lane 0 (positive): [ref_mel(P) | latent(L)]  cond = cond_proj
+//   lane 1 (negative): [ref_mel(P) | latent(L)]  cond = 0, prefix keys masked
+// The negative lane keeps the prefix in its sequence for shape symmetry, but
+// the additive key mask removes it, which reproduces the reference's
+// "uncond = DiT(xt, zeros)" exactly.
+//
+// Graph-optimisation contract:
+//   * cond_mlp (512->4096->1024 over T frames) is step-invariant: computed
+//     ONCE in prepare(), stored in cond_proj, never rebuilt per step.
+//   * timestep embedding + per-layer AdaRMSNorm scales depend on t and are
+//     recomputed each step (small: 1024-dim vectors).
+#include "dit.h"
+
+#include "ggml-backend.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <stdexcept>
+
+namespace svs {
+
+namespace {
+
+constexpr float kRopeTheta = 10000.0f;
+constexpr float kNormEps   = 1e-6f;
+constexpr float kNegInf    = -3.0e38f;
+
+// SinusoidalPosEmb(dim=1024): emb = exp(arange(half) * -log(10000)/(half-1))
+std::vector<float> timestep_features(float t, int width) {
+    const int half = width / 2;
+    std::vector<float> out(static_cast<size_t>(width));
+    const float scale = std::log(10000.0f) / static_cast<float>(half - 1);
+    for (int i = 0; i < half; ++i) {
+        const float f = t * std::exp(static_cast<float>(i) * -scale);
+        out[static_cast<size_t>(i)]         = std::sin(f);
+        out[static_cast<size_t>(i + half)]  = std::cos(f);
+    }
+    return out;
+}
+
+// AdaRMSNorm: rms_norm(x) * scale, where `scale` is a precomputed {1024, 1}
+// slice of the modulation bank. Splitting the projection out lets all 44
+// scale vectors come from a single GEMM per step (see build_modulation_bank).
+ggml_tensor * adaptive_rms(ggml_context * ctx, ggml_tensor * x, ggml_tensor * scale) {
+    ggml_tensor * n = ggml_rms_norm(ctx, x, kNormEps);
+    return ggml_mul(ctx, n, ggml_repeat(ctx, scale, n));
+}
+
+ggml_tensor * swiglu_ffn(ggml_context * ctx, ggml_tensor * x, const Model & m, const std::string & lp) {
+    ggml_tensor * gate = ggml_mul_mat(ctx, m.w.get(lp + "mlp.gate_proj.weight"), x);
+    ggml_tensor * up   = ggml_mul_mat(ctx, m.w.get(lp + "mlp.up_proj.weight"),   x);
+    ggml_tensor * h    = ggml_mul(ctx, ggml_silu(ctx, gate), up);
+    return ggml_mul_mat(ctx, m.w.get(lp + "mlp.down_proj.weight"), h);
+}
+
+// Non-causal self-attention over n_tokens with an additive {n_tokens, n_tokens} mask.
+// `explicit_attn` selects the materialised softmax(QK^T)V path, which is
+// slower and needs a 2.1 GiB score tensor but is used to cross-check flash
+// attention when hunting numerical/ordering problems.
+ggml_tensor * self_attn(ggml_context * ctx, ggml_tensor * x, ggml_tensor * kq_mask,
+                        ggml_tensor * rope_pos, const Model & m, const std::string & lp,
+                        int64_t n_tokens, bool explicit_attn) {
+    ggml_tensor * q = ggml_mul_mat(ctx, m.w.get(lp + "self_attn.q_proj.weight"), x);
+    ggml_tensor * k = ggml_mul_mat(ctx, m.w.get(lp + "self_attn.k_proj.weight"), x);
+    ggml_tensor * v = ggml_mul_mat(ctx, m.w.get(lp + "self_attn.v_proj.weight"), x);
+
+    q = ggml_reshape_4d(ctx, q, kHeadDim, kHeads, n_tokens, 1);
+    k = ggml_reshape_4d(ctx, k, kHeadDim, kHeads, n_tokens, 1);
+    v = ggml_reshape_4d(ctx, v, kHeadDim, kHeads, n_tokens, 1);
+
+    q = ggml_rope_ext(ctx, q, rope_pos, nullptr, kHeadDim, GGML_ROPE_TYPE_NEOX, 0,
+                      kRopeTheta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+    k = ggml_rope_ext(ctx, k, rope_pos, nullptr, kHeadDim, GGML_ROPE_TYPE_NEOX, 0,
+                      kRopeTheta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+
+    if (explicit_attn) {
+        ggml_tensor * kp = ggml_cont(ctx, ggml_permute(ctx, k, 0, 2, 1, 3));   // {hd, N, heads}
+        ggml_tensor * qp = ggml_cont(ctx, ggml_permute(ctx, q, 0, 2, 1, 3));
+        ggml_tensor * kq = ggml_mul_mat(ctx, kp, qp);                           // {N, N, heads}
+        // The mask is stored as F16 for flash attention; software softmax
+        // wants F32, so widen it here.
+        ggml_tensor * m32 = ggml_cast(ctx, kq_mask, GGML_TYPE_F32);
+        kq = ggml_soft_max_ext(ctx, kq, m32,
+                               1.0f / std::sqrt(static_cast<float>(kHeadDim)), 0.0f);
+        ggml_tensor * vt  = ggml_cont(ctx, ggml_permute(ctx, v, 1, 2, 0, 3));
+        ggml_tensor * kqv = ggml_mul_mat(ctx, vt, kq);                          // {hd, N, heads}
+        kqv = ggml_cont(ctx, ggml_permute(ctx, kqv, 0, 2, 1, 3));               // {hd, heads, N}
+        kqv = ggml_cont_2d(ctx, kqv, kHidden, n_tokens);
+        return ggml_mul_mat(ctx, m.w.get(lp + "self_attn.o_proj.weight"), kqv);
+    }
+
+    // Prefer flash attention: it never materialises the {N, N, heads}
+    // score tensor, which for N = 2T at 5738 tokens is 2.1 GiB and dominates
+    // the arena. That tensor is also why several split graphs could not
+    // coexist in 8 GiB of VRAM.
+    //
+    //   flash layout: q {hd, n_q, heads, 1}, k/v {hd, n_kv, heads, 1},
+    //                 mask {n_kv, n_q, 1, 1}, out {hd, n_q, heads, 1}
+    ggml_tensor * q3 = ggml_cont(ctx, ggml_permute(ctx, q, 0, 2, 1, 3));        // {hd, N, heads, 1}
+    ggml_tensor * k3 = ggml_cont(ctx, ggml_permute(ctx, k, 0, 2, 1, 3));        // {hd, N, heads, 1}
+    ggml_tensor * v3 = ggml_cont(ctx, ggml_permute(ctx, v, 0, 2, 1, 3));        // {hd, N, heads, 1}
+    // ggml_flash_attn_ext returns {v->ne[0], q->ne[2], q->ne[1], q->ne[3]}
+    //   = {hd, heads, N, 1} already, i.e. exactly the explicit path's output
+    // layout. No extra permute.
+    ggml_tensor * fa = ggml_flash_attn_ext(ctx, q3, k3, v3, kq_mask,
+                                           1.0f / std::sqrt(static_cast<float>(kHeadDim)), 0.0f, 0.0f);
+    ggml_tensor * kqv = ggml_cont_2d(ctx, ggml_cont(ctx, fa), kHidden, n_tokens);
+    return ggml_mul_mat(ctx, m.w.get(lp + "self_attn.o_proj.weight"), kqv);
+}
+
+} // namespace
+
+// Graphs. Each is SELF-CONTAINED and exactly ONE runs per step: running a
+// probe graph before the real one made the two graphs interfere on Vulkan
+// (verified: 0-hit cache runs diverged from the baseline at step 1 by ~4.9).
+// The hit/miss decision is therefore DEFERRED by one step, based on the
+// velocity change measured on the previous step.
+//   Full   : embed -> layers[0,22) -> head, plus the Mn residual for the
+//            TaylorSeer anchor refresh
+//   Cached : embed -> layers[0, fn) -> +rm_pred -> head   (skips Mn)
+enum class GraphMode { Full, Cached };
+
+struct GraphHandles {
+    ggml_context * ctx = nullptr;
+    ggml_gallocr_t alloc = nullptr;
+    ggml_cgraph * graph = nullptr;
+    ggml_tensor * latent = nullptr;   // {128, L}     input
+    ggml_tensor * t      = nullptr;   // {1024}       input
+    ggml_tensor * ref    = nullptr;   // {128, P}     input
+    ggml_tensor * h_out  = nullptr;   // {1024, 2T}   (unused, reserved)
+    ggml_tensor * rm_out = nullptr;   // {1024, 2T}   output (Full): Mn residual
+    ggml_tensor * pred   = nullptr;   // {128, L, 2}  output (Full/Cached)
+    ggml_tensor * h0     = nullptr;   // {1024, 2T}   embed output
+};
+
+struct Dit::Impl {
+    ggml_backend_t backend = nullptr;
+    const Model & model;
+    DitOptions opt;
+
+    int64_t prompt_frames = 0, target_frames = 0, total = 0;
+
+    // persistent device tensors
+    ggml_context * ctx_io = nullptr;
+    ggml_backend_buffer_t buf_io = nullptr;
+    ggml_tensor * cond_proj  = nullptr;   // {1024, T}  step-invariant
+    ggml_tensor * uncond_vec = nullptr;   // {1024}     cond_mlp(0), step-invariant
+    ggml_tensor * rope_pos_  = nullptr;   // {2T} I32
+    ggml_tensor * kq_mask    = nullptr;   // {2T, 2T} F32
+    const std::string * dump_xt = nullptr; // optional per-step xt dump prefix
+    bool dump_hf = false;                  // print the Fn split-point checksum
+
+    // graph
+    ggml_context * ctx_g = nullptr;
+    ggml_gallocr_t alloc = nullptr;
+    ggml_cgraph * graph = nullptr;
+    ggml_tensor * g_latent = nullptr;     // {128, L}
+    ggml_tensor * g_t      = nullptr;     // {1024}
+    ggml_tensor * g_ref    = nullptr;     // {128, P} reference mel prefix
+    ggml_tensor * g_pred   = nullptr;     // {128, L, 2}
+
+    // DBCache graphs. Only the ones the current mode needs are built.
+    GraphHandles g_full;    // complete graph (miss step, and the no-cache baseline)
+    GraphHandles g_cached;  // embed -> layers[0, fn) + rm_pred -> head
+    // One arena shared by every graph: they run strictly sequentially, so
+    // their intermediates can overlap. Without this, 5 separate arenas blow
+    // past 8 GB VRAM alongside the 2.8 GB of weights.
+    ggml_gallocr_t shared_alloc = nullptr;
+
+    // ---- DBCache state (FnB0 + TaylorSeer order 1) ----
+    // Anchors live on the HOST: they only change on full steps, and keeping
+    // them host-side avoids every ggml_cpy between graphs (a cpy result is a
+    // VIEW of its destination, which made cross-graph hand-off unreliable).
+    ggml_tensor * rm_pred_buf = nullptr;  // {1024, 2T} TaylorSeer residual, uploaded on a hit
+    std::vector<float> h_rm[2], h_rm_prev[2], h_rm_delta[2];
+    std::vector<float> h_rm_comb;         // {1024*2T} lane-stacked residual for a hit
+    int64_t anchor_step = -1, prev_anchor_step = -1;
+    bool    anchor_valid = false;
+    int64_t continuous = 0;
+
+    Impl(ggml_backend_t b, const Model & m, const DitOptions & o) : backend(b), model(m), opt(o) {
+        dump_xt = o.dump_xt;
+        dump_hf  = o.dump_hf;
+    }
+    ~Impl() {
+        free_graphs();
+        if (buf_io) ggml_backend_buffer_free(buf_io);
+        if (ctx_io) ggml_free(ctx_io);
+    }
+
+    static void free_one(GraphHandles & g) {
+        if (g.alloc) { ggml_gallocr_free(g.alloc); g.alloc = nullptr; }
+        if (g.ctx) { ggml_free(g.ctx); g.ctx = nullptr; }
+        g = GraphHandles{};
+    }
+    void free_graphs() {
+        free_one(g_full); free_one(g_cached);
+    }
+
+    void free_all() {
+        free_graphs();
+        if (buf_io) { ggml_backend_buffer_free(buf_io); buf_io = nullptr; }
+        if (ctx_io) { ggml_free(ctx_io); ctx_io = nullptr; }
+    }
+
+    void compute_cond_proj(const std::vector<float> & cond);
+    // The uncond branch feeds cond_mlp(zeros), which is a non-zero constant
+    // vector (bias terms survive SiLU). Compute it once.
+    void compute_uncond_vec();
+    GraphHandles build_graph(GraphMode mode, int64_t fn_blocks);
+    void reset_cache();
+};
+
+// ---------------------------------------------------------------------------
+void Dit::Impl::compute_cond_proj(const std::vector<float> & cond) {
+    // Mirrors CFMDecoder.reverse_diffusion + DiffLlama.forward:
+    //   cond_emb  : 512 -> 1024   (linear, part of the frame conditioning)
+    //   cond_mlp  : 1024 -> 4096 -> 1024
+    // Both are step-invariant, so the whole chain runs ONCE per request.
+    ggml_init_params ip{};
+    ip.mem_size   = 64ull << 20;
+    ip.mem_buffer = nullptr;
+    ip.no_alloc   = true;
+    ggml_context * c = ggml_init(ip);
+    if (!c) throw std::runtime_error("svs: cond ggml_init failed");
+    ggml_tensor * ci = ggml_new_tensor_2d(c, GGML_TYPE_F32, kCondDim, total);
+    ggml_set_input(ci);
+
+    ggml_tensor * h = ggml_mul_mat(c, model.w.get("cond.cond_emb.weight"), ci);   // {1024, T}
+    h = ggml_add(c, h, model.w.get("cond.cond_emb.bias"));
+    h = ggml_mul_mat(c, model.w.get("dit.cond_mlp.0.weight"), h);                // {4096, T}
+    h = ggml_add(c, h, model.w.get("dit.cond_mlp.0.bias"));
+    h = ggml_silu(c, h);
+    h = ggml_mul_mat(c, model.w.get("dit.cond_mlp.2.weight"), h);                // {1024, T}
+    h = ggml_add(c, h, model.w.get("dit.cond_mlp.2.bias"));
+    ggml_cgraph * g = ggml_new_graph(c);
+    ggml_build_forward_expand(g, ggml_cpy(c, h, cond_proj));
+    ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+    if (!ga || !ggml_gallocr_alloc_graph(ga, g)) { ggml_free(c); throw std::runtime_error("svs: cond alloc"); }
+    ggml_backend_tensor_set(ci, cond.data(), 0, cond.size() * sizeof(float));
+    if (ggml_backend_graph_compute(backend, g) != GGML_STATUS_SUCCESS) {
+        ggml_gallocr_free(ga); ggml_free(c);
+        throw std::runtime_error("svs: cond compute failed");
+    }
+    ggml_gallocr_free(ga);
+    ggml_free(c);
+}
+
+void Dit::Impl::compute_uncond_vec() {
+    ggml_init_params ip{};
+    ip.mem_size   = 4ull << 20;
+    ip.mem_buffer = nullptr;
+    ip.no_alloc   = true;
+    ggml_context * c = ggml_init(ip);
+    if (!c) throw std::runtime_error("svs: uncond ggml_init failed");
+
+    // Input for cond_mlp is exactly zeros, but it must be derived from an
+    // INITIALISED tensor: 0 * (uninitialised arena garbage) is not 0 -- if the
+    // garbage happens to be NaN/Inf the product stays NaN/Inf and poisons the
+    // whole unconditional branch. That made runs non-deterministic.
+    ggml_tensor * z = ggml_scale(c,
+        ggml_reshape_2d(c, model.w.get("cond.cond_emb.bias"), kHidden, 1), 0.0f);
+    ggml_tensor * h = ggml_mul_mat(c, model.w.get("dit.cond_mlp.0.weight"), z);
+    h = ggml_add(c, h, model.w.get("dit.cond_mlp.0.bias"));
+    h = ggml_silu(c, h);
+    h = ggml_mul_mat(c, model.w.get("dit.cond_mlp.2.weight"), h);
+    h = ggml_add(c, h, model.w.get("dit.cond_mlp.2.bias"));
+    ggml_cgraph * g = ggml_new_graph(c);
+    ggml_build_forward_expand(g, ggml_cpy(c, h, uncond_vec));
+    ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+    if (!ga || !ggml_gallocr_alloc_graph(ga, g)) { ggml_free(c); throw std::runtime_error("svs: uncond alloc"); }
+    if (ggml_backend_graph_compute(backend, g) != GGML_STATUS_SUCCESS) {
+        ggml_gallocr_free(ga); ggml_free(c);
+        throw std::runtime_error("svs: uncond compute failed");
+    }
+    ggml_gallocr_free(ga);
+    ggml_free(c);
+}
+
+// ---------------------------------------------------------------------------
+void Dit::Impl::reset_cache() {
+    anchor_step = -1;
+    prev_anchor_step = -1;
+    anchor_valid = false;
+    continuous = 0;
+}
+
+GraphHandles Dit::Impl::build_graph(GraphMode mode, int64_t fn_blocks) {
+    GraphHandles g;
+
+    ggml_init_params ip{};
+    ip.mem_size   = 1024ull << 20;
+    ip.mem_buffer = nullptr;
+    ip.no_alloc   = true;
+    ggml_context * ctx = ggml_init(ip);
+    if (!ctx) throw std::runtime_error("svs: dit ggml_init failed");
+    g.ctx = ctx;
+
+    const int64_t T = total, L = target_frames, P = prompt_frames, N = 2 * T;
+    ggml_tensor * rope_pos = rope_pos_;
+
+    // ---- inputs ----
+    ggml_tensor * lat = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kMelDim, L);
+    ggml_tensor * tt  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, kHidden);
+    ggml_tensor * ref = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kMelDim, P);
+    ggml_set_input(lat);
+    ggml_set_input(tt);
+    ggml_set_input(ref);
+    g.latent = lat;
+    g.t      = tt;
+    g.ref    = ref;
+
+    // Both CFG lanes live in one batch: lane 0 = [prompt | xt], lane 1 = [0 | xt]
+    // with the additive key mask removing lane 1's prefix keys.
+    // The negative lane needs a zero prefix. Derive it from `ref` (a graph
+    // input we always upload) rather than from a fresh ggml_new_tensor: the
+    // latter is uninitialised arena memory, and 0 * NaN/Inf stays NaN/Inf, so
+    // it silently poisons the attention scores of the whole fused batch.
+    ggml_tensor * zeros = ggml_scale(ctx, ref, 0.0f);                         // {128, P}, exact 0
+    ggml_tensor * pos   = ggml_concat(ctx, ref,   lat, 1);                    // {128, T}
+    ggml_tensor * neg   = ggml_concat(ctx, zeros, lat, 1);                    // {128, T}
+    ggml_tensor * x     = ggml_concat(ctx, pos, neg, 2);                      // {128, T, 2}
+    x = ggml_cont(ctx, ggml_reshape_2d(ctx, x, kMelDim, N));                  // {128, 2T}
+
+    // mel_mlp
+    ggml_tensor * h = ggml_mul_mat(ctx, model.w.get("dit.mel_mlp.0.weight"), x);
+    h = ggml_add(ctx, h, model.w.get("dit.mel_mlp.0.bias"));
+    h = ggml_silu(ctx, h);
+    h = ggml_mul_mat(ctx, model.w.get("dit.mel_mlp.2.weight"), h);
+    h = ggml_add(ctx, h, model.w.get("dit.mel_mlp.2.bias"));                  // {1024, 2T}
+
+    // cond: lane 0 = cond_proj, lane 1 = cond_mlp(zeros) (a constant vector)
+    ggml_tensor * c0 = ggml_reshape_3d(ctx, cond_proj, kHidden, T, 1);
+    ggml_tensor * c1 = ggml_repeat(ctx, ggml_reshape_3d(ctx, uncond_vec, kHidden, 1, 1),
+                                   ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kHidden, T, 1));
+    ggml_tensor * c  = ggml_concat(ctx, c0, c1, 2);                           // {1024, T, 2}
+    c = ggml_cont(ctx, ggml_reshape_2d(ctx, c, kHidden, N));
+    h = ggml_add(ctx, h, c);
+    ggml_tensor * h_embed = h;
+
+    // timestep embedding (depends on t, recomputed every step)
+    ggml_tensor * dt = ggml_reshape_2d(ctx, tt, kHidden, 1);
+    ggml_tensor * te = ggml_mul_mat(ctx, model.w.get("dit.diff_step_mlp.0.weight"), dt);
+    te = ggml_add(ctx, te, model.w.get("dit.diff_step_mlp.0.bias"));
+    te = ggml_silu(ctx, te);
+    te = ggml_mul_mat(ctx, model.w.get("dit.diff_step_mlp.2.weight"), te);
+    te = ggml_add(ctx, te, model.w.get("dit.diff_step_mlp.2.bias"));          // {1024, 1}
+
+    // ---- modulation bank: ONE GEMM for all 44 AdaRMSNorm scales ----
+    ggml_tensor * bank = ggml_mul_mat(ctx, model.mod_bank_w, te);             // {44*1024, 1}
+    bank = ggml_add(ctx, bank, ggml_reshape_2d(ctx, model.mod_bank_b, 2 * kLayers * kHidden, 1));
+    bank = ggml_reshape_2d(ctx, bank, kHidden, 2 * kLayers);                  // {1024, 44}
+
+    const auto scale_at = [&](int64_t block) {
+        ggml_tensor * v = ggml_view_2d(ctx, bank, kHidden, 1, bank->nb[1], block * bank->nb[1]);
+        return ggml_cont(ctx, v);                                             // {1024, 1}
+    };
+
+    const int64_t end_layer = (mode == GraphMode::Full) ? kLayers : fn_blocks;
+    g.graph = ggml_new_graph_custom(ctx, 32768, false);
+
+    ggml_tensor * hf = nullptr;
+    for (int64_t li = 0; li < end_layer; ++li) {
+        const std::string lp = "dit.layers." + std::to_string(li) + ".";
+        ggml_tensor * n  = adaptive_rms(ctx, h, scale_at(2 * li));
+        h = ggml_add(ctx, h, self_attn(ctx, n, kq_mask, rope_pos, model, lp, N, opt.explicit_attn));
+        ggml_tensor * n2 = adaptive_rms(ctx, h, scale_at(2 * li + 1));
+        h = ggml_add(ctx, h, swiglu_ffn(ctx, n2, model, lp));
+        if (li + 1 == fn_blocks) hf = h;
+    }
+    if (!hf) hf = h;   // fn_blocks == kLayers
+
+    // ---- head ----
+    if (mode == GraphMode::Cached) {
+        // Replace the skipped Mn block with its TaylorSeer prediction.
+        h = ggml_add(ctx, h, rm_pred_buf);
+    }
+    ggml_tensor * fscale = ggml_mul_mat(ctx, model.w.get("dit.norm.to_weight.weight"), te);
+    fscale = ggml_add(ctx, fscale, ggml_reshape_2d(ctx, model.w.get("dit.norm.to_weight.bias"), kHidden, 1));
+    ggml_tensor * o = adaptive_rms(ctx, h, fscale);
+    o = ggml_mul_mat(ctx, model.w.get("dit.mel_out_mlp.0.weight"), o);
+    o = ggml_add(ctx, o, model.w.get("dit.mel_out_mlp.0.bias"));
+    o = ggml_silu(ctx, o);
+    o = ggml_mul_mat(ctx, model.w.get("dit.mel_out_mlp.2.weight"), o);
+    o = ggml_add(ctx, o, model.w.get("dit.mel_out_mlp.2.bias"));              // {128, 2T}
+
+    // keep the target region of each lane: {128, L, 2}
+    ggml_tensor * p3 = ggml_cont(ctx, ggml_reshape_3d(ctx, o, kMelDim, T, 2));
+    ggml_tensor * pred = ggml_view_3d(ctx, p3, kMelDim, L, 2, p3->nb[1], p3->nb[2], P * p3->nb[1]);
+    pred = ggml_cont(ctx, pred);
+    ggml_set_output(pred);
+    g.pred = pred;
+    ggml_build_forward_expand(g.graph, pred);
+
+    if (mode == GraphMode::Full) {
+        // Mn residual, for the TaylorSeer anchor refresh. Emitted
+        // UNCONDITIONALLY: with `opt.cache` it would change the arena layout
+        // between cache and non-cache runs, and this runtime's Vulkan kernels
+        // proved sensitive to that (0-hit cache runs drifted to cosine 0.87
+        // against the baseline). Identical layouts make the two modes
+        // numerically identical.
+        g.rm_out = ggml_cont(ctx, ggml_sub(ctx, h, hf));
+        ggml_set_output(g.rm_out);
+        ggml_build_forward_expand(g.graph, g.rm_out);
+    }
+
+    g.alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+    if (!g.alloc || !ggml_gallocr_alloc_graph(g.alloc, g.graph))
+        throw std::runtime_error("svs: dit graph alloc failed");
+    return g;
+}
+Dit::Dit(ggml_backend_t backend, const Model & model, const DitOptions & opt)
+    : impl_(std::make_unique<Impl>(backend, model, opt)) {}
+
+Dit::~Dit() = default;
+void Dit::prepare(const std::vector<float> & cond, int64_t prompt_frames, int64_t target_frames,
+                  const std::vector<float> & ref_mel) {
+    Impl & s = *impl_;
+    const int64_t T = prompt_frames + target_frames;
+    if (static_cast<int64_t>(cond.size()) != T * kCondDim)
+        throw std::runtime_error("svs: conditioning size mismatch");
+    if (static_cast<int64_t>(ref_mel.size()) != prompt_frames * kMelDim)
+        throw std::runtime_error("svs: reference mel size mismatch");
+
+    const bool shape_changed = (s.total != T);
+    s.prompt_frames = prompt_frames;
+    s.target_frames = target_frames;
+    s.total = T;
+
+    if (shape_changed) {
+        s.free_all();
+        ggml_init_params ip{};
+        ip.mem_size   = 256ull << 20;
+        ip.mem_buffer = nullptr;
+        ip.no_alloc   = true;
+        s.ctx_io = ggml_init(ip);
+
+        const int64_t N = 2 * T;
+        s.cond_proj = ggml_new_tensor_2d(s.ctx_io, GGML_TYPE_F32, kHidden, T);
+        s.uncond_vec = ggml_new_tensor_1d(s.ctx_io, GGML_TYPE_F32, kHidden);
+        s.rope_pos_ = ggml_new_tensor_1d(s.ctx_io, GGML_TYPE_I32, N);
+        s.kq_mask   = ggml_new_tensor_2d(s.ctx_io, GGML_TYPE_F16, N, N);
+
+        // DBCache device buffer. Allocated unconditionally so the io buffer
+        // layout is identical in cache and non-cache runs.
+        s.rm_pred_buf = ggml_new_tensor_2d(s.ctx_io, GGML_TYPE_F32, kHidden, N);
+        s.buf_io = ggml_backend_alloc_ctx_tensors(s.ctx_io, s.backend);
+        if (!s.buf_io) throw std::runtime_error("svs: dit io alloc failed");
+
+        // RoPE positions, per lane:
+        //   lane 0 (cond)   : [0, T)   -- reference feeds [prompt | xt]
+        //   lane 1 (uncond) : [0, L)   -- reference feeds [xt] alone, so its
+        //                     target frames start at 0, NOT at P.
+        std::vector<int32_t> pos(static_cast<size_t>(N));
+        for (int64_t i = 0; i < T; ++i) pos[static_cast<size_t>(i)] = static_cast<int32_t>(i);
+        for (int64_t i = 0; i < T; ++i) {
+            pos[static_cast<size_t>(T + i)] = static_cast<int32_t>(i < prompt_frames ? i : i - prompt_frames);
+        }
+        ggml_backend_tensor_set(s.rope_pos_, pos.data(), 0, pos.size() * sizeof(int32_t));
+
+        // Additive key mask over the fused 2T sequence.
+        //   lane 0 rows [0,T)  : may attend to all of lane 0
+        //   lane 1 rows [T,2T) : may attend only to lane 1's target region
+        //                        [T+P, 2T); its own prefix keys are removed,
+        //                        which is what the reference's uncond branch
+        //                        (sequence length L, no prefix) does.
+        std::vector<float> mask(static_cast<size_t>(N) * N, 0.0f);
+        for (int64_t r = 0; r < N; ++r) {
+            const bool r_neg = r >= T;
+            for (int64_t c = 0; c < N; ++c) {
+                const bool c_neg = c >= T;
+                bool blocked = (r_neg != c_neg);                              // no cross-lane attention
+                if (r_neg && c_neg && (c - T) < prompt_frames) blocked = true; // uncond sees no prefix
+                if (blocked) mask[static_cast<size_t>(r) * N + c] = kNegInf;
+            }
+        }
+        // flash_attn_ext requires an F16 mask.
+        std::vector<ggml_fp16_t> mask_h(static_cast<size_t>(N) * N);
+        for (size_t i = 0; i < mask_h.size(); ++i) mask_h[i] = ggml_fp32_to_fp16(mask[i]);
+        ggml_backend_tensor_set(s.kq_mask, mask_h.data(), 0, mask_h.size() * sizeof(ggml_fp16_t));
+    }
+
+    s.compute_cond_proj(cond);
+    s.compute_uncond_vec();
+    s.reset_cache();
+
+    if (shape_changed) {
+        // Each graph owns its arena. Sharing one gallocr would be unsafe:
+        // every alloc_graph remaps the buffer and invalidates the tensor
+        // addresses of graphs allocated earlier.
+        if (s.opt.cache) {
+            const size_t span = static_cast<size_t>(2 * T) * static_cast<size_t>(kHidden);
+            s.h_rm_comb.assign(span, 0.0f);
+            for (int l = 0; l < 2; ++l) {
+                s.h_rm[l].assign(span, 0.0f);
+                s.h_rm_prev[l].assign(span, 0.0f);
+                s.h_rm_delta[l].assign(span, 0.0f);
+            }
+            // rm_pred_buf must be zeroed: the first cached step needs a
+            // defined value, and 0 * garbage would otherwise leak in.
+            {
+                std::vector<float> zero(span, 0.0f);
+                ggml_backend_tensor_set(s.rm_pred_buf, zero.data(), 0, zero.size() * sizeof(float));
+            }
+            s.g_full   = s.build_graph(GraphMode::Full,   s.opt.fn_blocks);   // miss step
+            // Caching is impossible with a zero threshold, so don't pay for
+            // the second arena in that case (explicit attention needs 2.1 GiB
+            // per graph and would OOM).
+            if (s.opt.residual_threshold > 0.0f)
+                s.g_cached = s.build_graph(GraphMode::Cached, s.opt.fn_blocks);
+        } else {
+            s.g_full = s.build_graph(GraphMode::Full, s.opt.fn_blocks);
+        }
+    }
+
+    // reference mel prefix is constant for the whole request
+    if (s.g_full.ref)   ggml_backend_tensor_set(s.g_full.ref,   ref_mel.data(), 0, ref_mel.size() * sizeof(float));
+    if (s.g_cached.ref) ggml_backend_tensor_set(s.g_cached.ref, ref_mel.data(), 0, ref_mel.size() * sizeof(float));
+}
+
+std::vector<float> Dit::velocity(const std::vector<float> & latent, float t, int lane) {
+    Impl & s = *impl_;
+    const int64_t L = s.target_frames;
+    if (static_cast<int64_t>(latent.size()) != L * kMelDim)
+        throw std::runtime_error("svs: velocity latent size mismatch");
+    if (!s.g_full.graph) throw std::runtime_error("svs: dit not prepared");
+
+    const auto feats = timestep_features(t, kHidden);
+    ggml_backend_tensor_set(s.g_full.latent, latent.data(), 0, latent.size() * sizeof(float));
+    ggml_backend_tensor_set(s.g_full.t, feats.data(), 0, feats.size() * sizeof(float));
+    if (ggml_backend_graph_compute(s.backend, s.g_full.graph) != GGML_STATUS_SUCCESS)
+        throw std::runtime_error("svs: dit velocity failed");
+
+    std::vector<float> pred(static_cast<size_t>(L) * kMelDim * 2);
+    ggml_backend_tensor_get(s.g_full.pred, pred.data(), 0, pred.size() * sizeof(float));
+    const size_t off = static_cast<size_t>(lane) * L * kMelDim;
+    return std::vector<float>(pred.begin() + off, pred.begin() + off + static_cast<size_t>(L) * kMelDim);
+}
+
+std::vector<float> Dit::sample(const std::vector<float> & noise, DitStats * stats) {
+    Impl & s = *impl_;
+    const int64_t L = s.target_frames;
+    const int64_t T = s.total;
+    if (static_cast<int64_t>(noise.size()) != L * kMelDim)
+        throw std::runtime_error("svs: noise size mismatch");
+    const bool use_cache = s.opt.cache;
+    if (!s.g_full.graph) throw std::runtime_error("svs: dit not prepared");
+
+    const float h = 1.0f / static_cast<float>(s.opt.steps);
+    const bool guided = s.opt.guidance > 0.0f;
+    const size_t lane = static_cast<size_t>(L) * kMelDim;
+    const size_t span = static_cast<size_t>(2 * T) * static_cast<size_t>(kHidden);
+    const int64_t last = s.opt.steps - 1;
+
+    std::vector<float> xt = noise;
+    std::vector<float> pred(lane * 2);
+    std::vector<float> rm_host(use_cache ? span : 0);
+    // Velocity of the previous step's positive lane, for the hit/miss metric.
+    std::vector<float> prev_vel(use_cache ? lane : 0);
+    bool have_prev_vel = false;
+    // Decided at the end of the previous step: exactly ONE graph runs per step.
+    bool want_cached = false;
+
+    if (stats) {
+        stats->full_steps = stats->cached_steps = 0;
+        stats->diff_cond.clear();
+        stats->diff_uncond.clear();
+    }
+
+    for (int64_t step = 0; step < s.opt.steps; ++step) {
+        const float t = (static_cast<float>(step) + 0.5f) * h;
+        const auto feats = timestep_features(t, kHidden);
+
+        const int64_t next = step + 1;
+        const bool allow = want_cached && s.anchor_valid && next != last && s.g_cached.graph &&
+                           (s.opt.max_continuous_cached < 0 ||
+                            s.continuous < s.opt.max_continuous_cached);
+
+        if (use_cache && allow) {
+            // ---- cached step: embed + Fn + TaylorSeer residual + head ----
+            const float k = static_cast<float>(step - s.anchor_step);
+            for (int l = 0; l < 2; ++l) {
+                const size_t base = static_cast<size_t>(l) * static_cast<size_t>(T) *
+                                    static_cast<size_t>(kHidden);
+                const size_t n = static_cast<size_t>(T) * static_cast<size_t>(kHidden);
+                for (size_t i = 0; i < n; ++i)
+                    s.h_rm_comb[base + i] = s.h_rm[l][base + i] + k * s.h_rm_delta[l][base + i];
+            }
+            ggml_backend_tensor_set(s.rm_pred_buf, s.h_rm_comb.data(), 0, span * sizeof(float));
+            ggml_backend_tensor_set(s.g_cached.latent, xt.data(), 0, xt.size() * sizeof(float));
+            ggml_backend_tensor_set(s.g_cached.t, feats.data(), 0, feats.size() * sizeof(float));
+            if (ggml_backend_graph_compute(s.backend, s.g_cached.graph) != GGML_STATUS_SUCCESS)
+                throw std::runtime_error("svs: dit cached step failed");
+            ggml_backend_tensor_get(s.g_cached.pred, pred.data(), 0, pred.size() * sizeof(float));
+            ++s.continuous;
+        } else {
+            // ---- full step ----
+            ggml_backend_tensor_set(s.g_full.latent, xt.data(), 0, xt.size() * sizeof(float));
+            ggml_backend_tensor_set(s.g_full.t, feats.data(), 0, feats.size() * sizeof(float));
+            if (ggml_backend_graph_compute(s.backend, s.g_full.graph) != GGML_STATUS_SUCCESS)
+                throw std::runtime_error("svs: dit full step failed");
+            ggml_backend_tensor_get(s.g_full.pred, pred.data(), 0, pred.size() * sizeof(float));
+
+            if (use_cache) {
+                // Refresh the TaylorSeer anchors: rm = hm - hf, with the
+                // first-order derivative taken over the full-step gap.
+                ggml_backend_tensor_get(s.g_full.rm_out, rm_host.data(), 0, span * sizeof(float));
+                const int64_t gap = (s.prev_anchor_step >= 0) ? (step - s.prev_anchor_step) : 0;
+                for (int l = 0; l < 2; ++l) {
+                    s.h_rm_prev[l] = s.h_rm[l];
+                    for (size_t i = 0; i < span; ++i) {
+                        s.h_rm[l][i] = rm_host[i];
+                        s.h_rm_delta[l][i] = (gap > 0)
+                            ? (rm_host[i] - s.h_rm_prev[l][i]) / static_cast<float>(gap)
+                            : 0.0f;
+                    }
+                }
+                s.prev_anchor_step = s.anchor_step;
+                s.anchor_step = step;
+                s.anchor_valid = true;
+                s.continuous = 0;
+            }
+        }
+
+        // ---- decide whether the NEXT step may reuse this residual ----
+        // Metric: relative L1 change of the positive-lane velocity between
+        // consecutive steps. Cheap (pred is already on the host) and it has a
+        // natural scale, unlike a raw hidden-state residual.
+        if (use_cache) {
+            const float * pos = pred.data();
+            const float * neg = pred.data() + lane;
+            float d_cond = 0.0f, d_uncond = 0.0f;
+            if (have_prev_vel) {
+                double num_c = 0, den_c = 0, num_u = 0, den_u = 0;
+                for (size_t i = 0; i < lane; ++i) {
+                    num_c += std::fabs(pos[i] - prev_vel[i]);
+                    den_c += std::fabs(prev_vel[i]);
+                    num_u += std::fabs(neg[i] - prev_vel[i]);
+                    den_u += std::fabs(prev_vel[i]);
+                }
+                const double eps = 1e-12;
+                d_cond   = static_cast<float>(num_c / std::max(den_c, eps));
+                d_uncond = static_cast<float>(num_u / std::max(den_u, eps));
+            }
+            if (have_prev_vel) {
+                want_cached = (d_cond < s.opt.residual_threshold &&
+                               d_uncond < s.opt.residual_threshold &&
+                               next >= s.opt.warmup_steps && next != last);
+            }
+            for (size_t i = 0; i < lane; ++i) prev_vel[i] = pos[i];
+            have_prev_vel = true;
+            if (stats) {
+                stats->diff_cond.push_back(d_cond);
+                stats->diff_uncond.push_back(d_uncond);
+            }
+        }
+
+        // ---- CFG + rescale + midpoint Euler ----
+        const float * ppos = pred.data();
+        const float * pneg = pred.data() + lane;
+        if (guided) {
+            // torch's .std() is the UNBIASED estimator around the MEAN:
+            //   std = sqrt( sum((x - mean)^2) / (N - 1) )
+            double mp = 0, mg = 0;
+            for (size_t i = 0; i < lane; ++i) {
+                mp += ppos[i];
+                mg += ppos[i] + s.opt.guidance * (ppos[i] - pneg[i]);
+            }
+            mp /= static_cast<double>(lane);
+            mg /= static_cast<double>(lane);
+            double sp = 0, sg = 0;
+            for (size_t i = 0; i < lane; ++i) {
+                const float g = ppos[i] + s.opt.guidance * (ppos[i] - pneg[i]);
+                const double dp = ppos[i] - mp, dg = g - mg;
+                sp += dp * dp;
+                sg += dg * dg;
+            }
+            const double n = static_cast<double>(lane) - 1.0;
+            const float std_p = std::sqrt(sp / n);
+            const float std_g = std::sqrt(sg / n);
+            const float factor = s.opt.rescale * (std_g > 0 ? std_p / std_g : 1.0f) + (1.0f - s.opt.rescale);
+            for (size_t i = 0; i < lane; ++i)
+                xt[i] += (ppos[i] + s.opt.guidance * (ppos[i] - pneg[i])) * factor * h;
+        } else {
+            for (size_t i = 0; i < lane; ++i) xt[i] += ppos[i] * h;
+        }
+
+        if (stats) {
+            if (use_cache && allow) ++stats->cached_steps;
+            else                    ++stats->full_steps;
+        }
+        if (s.dump_xt) {
+            const std::string file = *s.dump_xt + ".xt" + std::to_string(step);
+            FILE * f = std::fopen(file.c_str(), "wb");
+            if (f) { std::fwrite(xt.data(), 4, xt.size(), f); std::fclose(f); }
+        }
+    }
+    return xt;
+}
+
+} // namespace svs
+
