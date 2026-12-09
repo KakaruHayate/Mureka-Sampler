@@ -36,6 +36,9 @@ struct DitOptions {
     // Use the materialised softmax(QK^T)V path instead of flash attention.
     // Slower and needs a 2.1 GiB arena, but useful for cross-checking.
     bool explicit_attn = false;
+    // A/B reference: one flash-attention call over the fused 2T sequence
+    // instead of batch=2 over T. Same maths, twice the attention FLOPs.
+    bool fused_attn = false;
 };
 
 struct DitStats {
@@ -70,6 +73,7 @@ class Dit {
 };
 
 } // namespace svs
+
 
 
 

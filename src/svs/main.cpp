@@ -1,4 +1,4 @@
-// SoulX-Singer SVS runtime -- CLI.
+﻿// SoulX-Singer SVS runtime -- CLI.
 //
 //   svs_cli --model svs-f32.bin --phoneset phone_set.json \
 //           --prompt-meta ref.json --target-meta tgt.json --prompt-wav ref24k.wav \
@@ -269,6 +269,7 @@ int main(int argc, char ** argv) {
         opt.max_continuous_cached = std::stoll(arg(argc, argv, "--cache-max-cont", "3"));
         opt.dump_hf = has_flag(argc, argv, "--dump-hf");
         opt.explicit_attn = has_flag(argc, argv, "--explicit-attn");
+        opt.fused_attn = has_flag(argc, argv, "--fused-attn");
         if (opt.fn_blocks < 1 || opt.fn_blocks > svs::kLayers)
             throw std::runtime_error("--cache-fn must be in [1, 22]");
 
@@ -423,5 +424,6 @@ int main(int argc, char ** argv) {
         return 1;
     }
 }
+
 
 
