@@ -618,6 +618,34 @@ RoPE，那条经验不适用。
 
 ---
 
+### mel 提取改用 pocketfft（批量 r2c + 分条多线程）
+
+手写的 `fft.cpp` 是「128 点 radix-2 + 直接 15 点组合」，stage 2 每帧 28,800 次复乘，
+而且最初连 sin/cos 都在内层算（见上一节）。换成
+[pocketfft](https://github.com/mreineck/pocketfft)（`cpp` 分支 `32424d2`，
+header-only，BSD-3，vendored 在 `third_party/pocketfft/`）：
+
+- `pocketfft::r2c` 直接出半谱（我们只要 `n_fft/2+1 = 961` 个 bin），省掉复数 FFT 的一半工作
+- **按帧批量**：把整个 stripe 的帧塞进一个 `[n_fft, block]` 缓冲，一次 `r2c` 调用，
+  plan 只建一次
+- **分条多线程**：帧之间独立，`min(hw, 8, frames/128+1)` 个线程各跑一个 stripe
+  （和 game.cpp 一样；32 逻辑核的机器上 target 的 2548 帧用满 8 线程）
+
+`fft.cpp` / `fft.h` 已删除（vocos 走 GPU iSTFT、mel 走 pocketfft，没有调用方了）。
+
+| | 之前 | 之后 |
+|---|---|---|
+| mel 部分（prompt 321 帧）| 563 ms | **282 ms** |
+| 完整流程墙钟（32 步 + cache）| 12882 ms | **12642 ms** |
+| 其中未计入部分（后端 init + mel + scoring）| 2056 ms | **1833 ms** |
+
+`reference_mel` 仍 **1.00000000**（max_abs 1.60e-4），conditioning `0.99999956`、
+velocity `0.99999586 / 0.99999282`。
+
+注意 game.cpp 的 mel 投影里 `sqrt` 是在 `m` 循环内重算的（128× 冗余），我们已经提到循环外。
+
+---
+
 ## 启动开销剖析（以及为什么 pipeline 缓存没用）
 
 用 1 步运行 + 分段计时把启动拆开（`--stage mel`，总 4218 ms）：

@@ -1,10 +1,13 @@
 // SoulX-Singer SVS runtime -- score parsing, mel frontend, conditioning.
 #include "conditioning.h"
-#include "fft.h"
+
+#include "pocketfft_hdronly.h"
 
 #include "ggml-backend.h"
 
 #include <algorithm>
+#include <complex>
+#include <thread>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -357,28 +360,70 @@ std::vector<float> MelFrontend::compute(const std::vector<float> & wav) {
     }
 
     std::vector<float> out(static_cast<size_t>(frames) * n_mels);
-    std::vector<float> seg(static_cast<size_t>(nfft)), re(static_cast<size_t>(nfft)), im(static_cast<size_t>(nfft));
-    // One magnitude per bin feeds all n_mels filters; it used to be recomputed
-    // inside the mel loop (128x redundant sqrt).
-    std::vector<float> mag(static_cast<size_t>(bins));
     const float norm = 1.0f / std::sqrt(var);
 
-    for (int64_t f = 0; f < frames; ++f) {
-        const size_t base = static_cast<size_t>(f) * kHop;
-        for (int64_t i = 0; i < nfft; ++i) seg[static_cast<size_t>(i)] = y[base + static_cast<size_t>(i)] * hann_w[static_cast<size_t>(i)];
-        fft(seg.data(), nullptr, re.data(), im.data(), static_cast<int>(nfft), -1);
-        for (int64_t b = 0; b < bins; ++b) {
-            const float rr = re[static_cast<size_t>(b)], ii = im[static_cast<size_t>(b)];
-            mag[static_cast<size_t>(b)] = std::sqrt(rr * rr + ii * ii + 1e-9f);
+    // Frames are independent: split into stripes and run one BATCHED pocketfft
+    // r2c per stripe, which amortises the plan across frames. pocketfft is a
+    // proper mixed-radix transform and returns the half spectrum directly, unlike
+    // the hand-rolled 128-point radix-2 + direct 15-point combination.
+    auto worker = [&](int64_t t_begin, int64_t t_end) {
+        const int64_t block = t_end - t_begin;
+        std::vector<float> f2d(static_cast<size_t>(nfft) * static_cast<size_t>(block));
+        std::vector<std::complex<float>> s2d(static_cast<size_t>(bins) * static_cast<size_t>(block));
+        std::vector<float> mag(static_cast<size_t>(bins));
+
+        // window into a [nfft, block] buffer, frames column-contiguous
+        for (int64_t f = t_begin; f < t_end; ++f) {
+            const size_t base = static_cast<size_t>(f) * kHop;
+            float * dst = f2d.data() + static_cast<size_t>(f - t_begin) * static_cast<size_t>(nfft);
+            for (int64_t i = 0; i < nfft; ++i) dst[i] = y[base + static_cast<size_t>(i)] * hann_w[static_cast<size_t>(i)];
         }
-        // mel -> log -> normalize
-        for (int m = 0; m < n_mels; ++m) {
-            float acc = 0.0f;
-            const float * row = mel_basis.data() + static_cast<size_t>(m) * bins;
-            for (int b = 0; b < bins; ++b) acc += row[b] * mag[static_cast<size_t>(b)];
-            out[static_cast<size_t>(f) * n_mels + static_cast<size_t>(m)] = (std::log(std::max(acc, 1e-5f)) - mean) * norm;
+
+        pocketfft::shape_t  shape  = {static_cast<size_t>(nfft), static_cast<size_t>(block)};
+        pocketfft::stride_t stride_in  = {static_cast<std::ptrdiff_t>(sizeof(float)),
+                                          static_cast<std::ptrdiff_t>(sizeof(float) * nfft)};
+        pocketfft::stride_t stride_out = {static_cast<std::ptrdiff_t>(sizeof(std::complex<float>)),
+                                          static_cast<std::ptrdiff_t>(sizeof(std::complex<float>) * bins)};
+        pocketfft::shape_t  axes   = {0};
+        pocketfft::r2c(shape, stride_in, stride_out, axes, pocketfft::FORWARD,
+                       f2d.data(), s2d.data(), 1.0f);
+
+        for (int64_t f = t_begin; f < t_end; ++f) {
+            const std::complex<float> * sp =
+                s2d.data() + static_cast<size_t>(f - t_begin) * static_cast<size_t>(bins);
+            // one magnitude per bin for all n_mels filters
+            for (int b = 0; b < bins; ++b) {
+                const float rr = sp[b].real(), ii = sp[b].imag();
+                mag[static_cast<size_t>(b)] = std::sqrt(rr * rr + ii * ii + 1e-9f);
+            }
+            float * dst = out.data() + static_cast<size_t>(f) * static_cast<size_t>(n_mels);
+            for (int m = 0; m < n_mels; ++m) {
+                const float * row = mel_basis.data() + static_cast<size_t>(m) * static_cast<size_t>(bins);
+                float acc = 0.0f;
+                for (int b = 0; b < bins; ++b) acc += row[b] * mag[static_cast<size_t>(b)];
+                dst[m] = (std::log(std::max(acc, 1e-5f)) - mean) * norm;
+            }
         }
+    };
+
+    unsigned hw = std::thread::hardware_concurrency();
+    if (hw == 0) hw = 1;
+    const int n_thr = std::max(1, std::min<int>(std::min<unsigned>(hw, 8u),
+                                                static_cast<int>(frames / 128 + 1)));
+    if (n_thr <= 1 || frames < 256) {
+        worker(0, frames);
+        return out;
     }
+    const int64_t per = (frames + n_thr - 1) / n_thr;
+    std::vector<std::thread> pool;
+    pool.reserve(static_cast<size_t>(n_thr));
+    for (int i = 0; i < n_thr; ++i) {
+        const int64_t t0 = static_cast<int64_t>(i) * per;
+        const int64_t t1 = std::min<int64_t>(frames, t0 + per);
+        if (t0 >= t1) break;
+        pool.emplace_back(worker, t0, t1);
+    }
+    for (auto & th : pool) th.join();
     return out;
 }
 
