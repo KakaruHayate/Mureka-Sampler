@@ -197,11 +197,74 @@ def merge_qkv(path_in, path_out):
     print("[repack] header=%d data=%d total=%d" % (hb, db, hb + db))
 
 
+def upcast_tensors(path_in, path_out, names):
+    """Rewrite matching F16 tensors as F32 (same element order, nbytes doubles)."""
+    import numpy as np
+
+    version, cfg, entries, data = read_container(path_in)
+    out_entries, blobs = [], []
+    off = 0
+    done = 0
+    for e in entries:
+        blob = data[e["offset"]:e["offset"] + e["nbytes"]]
+        if e["name"] in names and e["dtype"] == 1:
+            blob = np.frombuffer(blob, dtype=np.float16).astype(np.float32).tobytes()
+            e = {**e, "dtype": 0, "nbytes": len(blob)}
+            done += 1
+        elif e["name"] in names:
+            print("[repack] %s is not F16, left as-is" % e["name"])
+        out_entries.append({**e, "offset": off})
+        pb = pad8(blob)
+        blobs.append(pb)
+        off += len(pb)
+
+    hb, db = write_container(path_out, version, cfg, out_entries, b"".join(blobs))
+    print("[repack] %s -> %s" % (path_in, path_out))
+    print("[repack] upcast %d tensor(s), tensors=%d" % (done, len(out_entries)))
+    print("[repack] header=%d data=%d total=%d" % (hb, db, hb + db))
+
+
+def replace_tensors(path_in, src_path, path_out, names):
+    """Copy tensor payload(s) NAME from src_path into path_in (dtype may change)."""
+    version, cfg, entries, data = read_container(path_in)
+    _sv, _sc, sentries, sdata = read_container(src_path)
+    smap = {e["name"]: e for e in sentries}
+
+    out_entries, blobs = [], []
+    off = 0
+    done = 0
+    for e in entries:
+        if e["name"] in names:
+            se = smap.get(e["name"])
+            if se is None:
+                raise SystemExit("missing %s in %s" % (e["name"], src_path))
+            if list(se["dims"]) != list(e["dims"]):
+                raise SystemExit("shape mismatch for " + e["name"])
+            blob = sdata[se["offset"]:se["offset"] + se["nbytes"]]
+            e = {**e, "dtype": se["dtype"], "nbytes": len(blob)}
+            done += 1
+        else:
+            blob = data[e["offset"]:e["offset"] + e["nbytes"]]
+        out_entries.append({**e, "offset": off})
+        pb = pad8(blob)
+        blobs.append(pb)
+        off += len(pb)
+
+    hb, db = write_container(path_out, version, cfg, out_entries, b"".join(blobs))
+    print("[repack] %s + %s -> %s" % (path_in, src_path, path_out))
+    print("[repack] replaced %d tensor(s), tensors=%d" % (done, len(out_entries)))
+    print("[repack] header=%d data=%d total=%d" % (hb, db, hb + db))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--gate-up", nargs=2, metavar=("IN", "OUT"))
     ap.add_argument("--fuse-qkv", nargs=2, metavar=("IN", "OUT"))
+    ap.add_argument("--upcast", nargs=3, metavar=("NAME", "IN", "OUT"),
+                    help="rewrite tensor NAME from F16 to F32")
+    ap.add_argument("--replace", nargs=4, metavar=("NAME", "SRC", "IN", "OUT"),
+                    help="take tensor NAME's payload from container SRC")
     ap.add_argument("--match", default="dit.layers.0.mlp")
     ap.add_argument("paths", nargs="*")
     a = ap.parse_args()
@@ -222,6 +285,12 @@ def main():
         return 0
     if a.fuse_qkv:
         merge_qkv(a.fuse_qkv[0], a.fuse_qkv[1])
+        return 0
+    if a.upcast:
+        upcast_tensors(a.upcast[1], a.upcast[2], {a.upcast[0]})
+        return 0
+    if a.replace:
+        replace_tensors(a.replace[2], a.replace[1], a.replace[3], {a.replace[0]})
         return 0
     ap.print_help()
     return 1

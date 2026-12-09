@@ -37,6 +37,9 @@ import torch
 
 F32, F16, Q8 = 0, 1, 2
 
+# Tensors that stay F32 in every export: read on the host, never uploaded.
+HOST_F32 = {"mel.mel_basis"}
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from gguf_writer import (  # noqa: E402
     write_gguf, GGML_F32, GGML_F16, GGML_Q8_0,
@@ -255,8 +258,13 @@ def main():
             dtype = Q8
             quantized = True
         elif args.dtype in ("f16", "q8"):
-            # keep 1-D / tiny tensors in f32: norms, biases, mel basis, window
-            if a.ndim >= 2 and a.size >= 4096:
+            # Tensors the HOST consumes must stay F32: they never go to the GPU, so
+            # F16 storage buys nothing and only adds error. The mel filterbank is
+            # the one that matters -- the reference builds the mel spectrogram from
+            # an F32 filterbank, and rounding it costs 1.6e-4 of max_abs in the mel
+            # (vs 1.3e-4 with an F32 basis).
+            host_f32 = name in HOST_F32
+            if not host_f32 and a.ndim >= 2 and a.size >= 4096:
                 a = a.astype(np.float16)
                 dtype = F16
         if not quantized:
