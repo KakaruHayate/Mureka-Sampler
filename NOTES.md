@@ -618,7 +618,47 @@ RoPE，那条经验不适用。
 
 ---
 
-### 精度预算：F16 推理到底损失了什么
+### 为什么 attention 的 q 不能用 F16（可行性探针的结论）
+
+torch `use_fp16` 下 SDPA 的 q/k/v 全是 half，我们只有 k/v 是 F16、q 是 F32。曾经实测
+「q/k/v 全 F16 → FA 快 3.8×，但输出 garbage（cosine 0.019）」。探针结论：
+
+**1. 后端确实不支持 F16 q，而且是静默不报错**
+
+- `flash_attn.comp` / `flash_attn_cm1.comp`：`layout (binding = 0) readonly buffer Q {float data_q[];}` —— q 硬编码 float
+- `flash_attn_cm2.comp`（我们走这条，因为 `device->coopmat2 ? FA_COOPMAT2`）：q 通过
+  `coopmat<Q_TYPE,...>` 加载，而 `Q_TYPE` 是**编译期宏**，生成器只发了一个变体：
+  `string_to_spv("flash_attn_f32_f16", "flash_attn_cm2.comp", {..., {"Q_TYPE", "float"}, ...})`
+- `vk_fa_pipeline_state` 里**没有 `q_type`** 字段，所以 q 的 dtype 不参与 pipeline 选择；
+  而 shader 的 stride 来自 `q->nb`，F16 q 会让它按 F32 解释半数字节 → garbage
+
+**2. 但这个补丁不值得做，因为没有真实收益**
+
+代码其实已经为「带类型的 Q」预留了结构：
+
+```glsl
+coopmat<Q_TYPE, gl_ScopeWorkgroup, Br, HSK_pad, gl_MatrixUseAccumulator> Q;
+coopmat<FLOAT_TYPE, gl_ScopeWorkgroup, Br, HSK_pad, gl_MatrixUseA> Qf16;
+coopMatLoadTensorNV(Q, data_q, q_offset, ...);
+Qf16 = coopmat<FLOAT_TYPE, ...>(Q);      // 显式转换，今天 Q_TYPE==float 时是冗余的
+```
+
+所以加 `f16` 变体大约是 30–50 行（生成器加实例化 + pipeline key 加 `q_type`）。**但是**：
+
+- **MMA 的操作数本来就是 half**（`FLOAT_TYPE` = `float16_t`）。证据：FA 实测
+  19.4 TFLOPS，超过 TF32 峰值（~14 TFLOPS），只可能是 F16 tensor core。也就是说
+  QK^T / PV 已经跑在 F16 矩阵指令上，把 q 的**存储**改成 F16 只是省一次 float→half 转换
+- **q 在 FA 里几乎不占带宽**：每个 q tile 只加载一次 `Br × HSK`，K/V 是按 tile 流式
+  读 `N × HSK`。q 的占比约 `Br/N ≈ 1–2%`
+- 之前那个「3.8×」是假象：F16 q 让 `q_stride` 减半，shader 读了一半字节、干的是同样的
+  活（只是算出来是垃圾），这个数字从来没有测到「真实的 F16-q FA」
+
+**结论**：FA 的开销由 K/V 流式读取和两次已优化的 F16 MMA 决定，q 的 dtype 不是优化点。
+19.4 TFLOPS / ~28–30 TFLOPS 峰值 ≈ 65–70%，这是 flash attention 带 softmax 开销的正常水平。
+
+---
+
+## 精度预算：F16 推理到底损失了什么
 
 torch 参考实现推荐 F16 推理。为了回答"我们哪里精度吃亏"，把每处误差量化
 （对同一个 torch F32 参考）：
