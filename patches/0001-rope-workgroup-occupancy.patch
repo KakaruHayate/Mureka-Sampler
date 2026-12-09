@@ -1,0 +1,125 @@
+diff --git a/src/ggml-vulkan/ggml-vulkan.cpp b/src/ggml-vulkan/ggml-vulkan.cpp
+index a923755f..903745aa 100644
+--- a/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -5679,18 +5679,18 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     ggml_vk_create_pipeline(device, device->pipeline_soft_max_large2_f32_f16, "soft_max_large2_f32_f16", soft_max_large2_f32_f16_len, soft_max_large2_f32_f16_data, "main", 6, sizeof(vk_op_soft_max_push_constants), {1, 1, 1}, { 128, 4 }, 1, true);
+     ggml_vk_create_pipeline(device, device->pipeline_soft_max_large3_f32_f16, "soft_max_large3_f32_f16", soft_max_large3_f32_f16_len, soft_max_large3_f32_f16_data, "main", 6, sizeof(vk_op_soft_max_push_constants), {1, 1, 1}, { 128, 4 }, 1, true);
+ 
+-    ggml_vk_create_pipeline(device, device->pipeline_rope_norm_f32, "rope_norm_f32", rope_norm_f32_len, rope_norm_f32_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
+-    ggml_vk_create_pipeline(device, device->pipeline_rope_neox_f32, "rope_neox_f32", rope_neox_f32_len, rope_neox_f32_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
++    ggml_vk_create_pipeline(device, device->pipeline_rope_norm_f32, "rope_norm_f32", rope_norm_f32_len, rope_norm_f32_data, "main", 5, sizeof(vk_op_rope_push_constants), {32, 8, 1}, {}, 1);
++    ggml_vk_create_pipeline(device, device->pipeline_rope_neox_f32, "rope_neox_f32", rope_neox_f32_len, rope_neox_f32_data, "main", 5, sizeof(vk_op_rope_push_constants), {32, 8, 1}, {}, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_rope_multi_f32, "rope_multi_f32", rope_multi_f32_len, rope_multi_f32_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_rope_vision_f32, "rope_vision_f32", rope_vision_f32_len, rope_vision_f32_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
+ 
+-    ggml_vk_create_pipeline(device, device->pipeline_rope_norm_f16, "rope_norm_f16", rope_norm_f16_len, rope_norm_f16_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
+-    ggml_vk_create_pipeline(device, device->pipeline_rope_neox_f16, "rope_neox_f16", rope_neox_f16_len, rope_neox_f16_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
++    ggml_vk_create_pipeline(device, device->pipeline_rope_norm_f16, "rope_norm_f16", rope_norm_f16_len, rope_norm_f16_data, "main", 5, sizeof(vk_op_rope_push_constants), {32, 8, 1}, {}, 1);
++    ggml_vk_create_pipeline(device, device->pipeline_rope_neox_f16, "rope_neox_f16", rope_neox_f16_len, rope_neox_f16_data, "main", 5, sizeof(vk_op_rope_push_constants), {32, 8, 1}, {}, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_rope_multi_f16, "rope_multi_f16", rope_multi_f16_len, rope_multi_f16_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_rope_vision_f16, "rope_vision_f16", rope_vision_f16_len, rope_vision_f16_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
+ 
+-    ggml_vk_create_pipeline(device, device->pipeline_rope_norm_f32_f16, "rope_norm_f32_f16", rope_norm_f32_f16_len, rope_norm_f32_f16_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
+-    ggml_vk_create_pipeline(device, device->pipeline_rope_neox_f32_f16, "rope_neox_f32_f16", rope_neox_f32_f16_len, rope_neox_f32_f16_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
++    ggml_vk_create_pipeline(device, device->pipeline_rope_norm_f32_f16, "rope_norm_f32_f16", rope_norm_f32_f16_len, rope_norm_f32_f16_data, "main", 5, sizeof(vk_op_rope_push_constants), {32, 8, 1}, {}, 1);
++    ggml_vk_create_pipeline(device, device->pipeline_rope_neox_f32_f16, "rope_neox_f32_f16", rope_neox_f32_f16_len, rope_neox_f32_f16_data, "main", 5, sizeof(vk_op_rope_push_constants), {32, 8, 1}, {}, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_rope_multi_f32_f16, "rope_multi_f32_f16", rope_multi_f32_f16_len, rope_multi_f32_f16_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
+ 
+     for (uint32_t i = 0; i < num_argsort_pipelines; ++i) {
+@@ -11982,13 +11982,19 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
+     case GGML_OP_ROPE:
+     case GGML_OP_ROPE_BACK:
+         {
++            // x is the head_dim pair index and y is the row now (rope_head.glsl
++            // was changed to make a warp cover one contiguous row), so the
++            // dispatch is { pairs, rows, z } instead of { rows, ne00, z }.
+             uint32_t nrows = (uint32_t)ggml_nrows(src0);
+             uint32_t z = 1;
+-            if (nrows > ctx->device->properties.limits.maxComputeWorkGroupCount[0]) {
++            if (nrows > 32768) {   // the shader forms row = y + 32768*z
+                 z = CEIL_DIV(nrows, 32768);
+                 nrows = 32768;
+             }
+-            elements = { nrows, (uint32_t)ne00, z };
++            // ne00/2 rather than n_dims/2: ne00 is always available here (dst may
++            // already have been replaced by the fused set_rows node), and using it
++            // as an upper bound is safe because the shader guards i0 >= p.n_dims.
++            elements = { (uint32_t)(ne00 / 2), nrows, z };
+ 
+         } break;
+     case GGML_OP_GET_ROWS:
+diff --git a/src/ggml-vulkan/vulkan-shaders/rope_head.glsl b/src/ggml-vulkan/vulkan-shaders/rope_head.glsl
+index 51a127bc..bc54d848 100644
+--- a/src/ggml-vulkan/vulkan-shaders/rope_head.glsl
++++ b/src/ggml-vulkan/vulkan-shaders/rope_head.glsl
+@@ -4,7 +4,8 @@
+ 
+ #include "rope_params.glsl"
+ 
+-layout(local_size_x = 1, local_size_y = 256, local_size_z = 1) in;
++// x = head_dim pair index, y = row: a warp covers exactly one contiguous row.
++layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+ 
+ layout (binding = 0) readonly buffer X {A_TYPE rope_data_a[];};
+ layout (binding = 1) readonly buffer Y {int rope_data_pos[];};
+diff --git a/src/ggml-vulkan/vulkan-shaders/rope_multi.comp b/src/ggml-vulkan/vulkan-shaders/rope_multi.comp
+index 1528fbee..812f283f 100644
+--- a/src/ggml-vulkan/vulkan-shaders/rope_multi.comp
++++ b/src/ggml-vulkan/vulkan-shaders/rope_multi.comp
+@@ -4,8 +4,8 @@
+ #include "rope_funcs.glsl"
+ 
+ void main() {
+-    const uint i0 = 2*gl_GlobalInvocationID.y;
+-    const uint row = gl_GlobalInvocationID.x + 32768 * gl_GlobalInvocationID.z;
++    const uint i0 = 2*gl_GlobalInvocationID.x;
++    const uint row = gl_GlobalInvocationID.y + 32768 * gl_GlobalInvocationID.z;
+     if (row >= pc.nrows) {
+         return;
+     }
+diff --git a/src/ggml-vulkan/vulkan-shaders/rope_neox.comp b/src/ggml-vulkan/vulkan-shaders/rope_neox.comp
+index ad089609..f1ff13f3 100644
+--- a/src/ggml-vulkan/vulkan-shaders/rope_neox.comp
++++ b/src/ggml-vulkan/vulkan-shaders/rope_neox.comp
+@@ -4,8 +4,8 @@
+ #include "rope_funcs.glsl"
+ 
+ void main() {
+-    const uint i0 = 2*gl_GlobalInvocationID.y;
+-    const uint row = gl_GlobalInvocationID.x + 32768 * gl_GlobalInvocationID.z;
++    const uint i0 = 2*gl_GlobalInvocationID.x;
++    const uint row = gl_GlobalInvocationID.y + 32768 * gl_GlobalInvocationID.z;
+     if (row >= pc.nrows) {
+         return;
+     }
+diff --git a/src/ggml-vulkan/vulkan-shaders/rope_norm.comp b/src/ggml-vulkan/vulkan-shaders/rope_norm.comp
+index 11220817..f83bcf47 100644
+--- a/src/ggml-vulkan/vulkan-shaders/rope_norm.comp
++++ b/src/ggml-vulkan/vulkan-shaders/rope_norm.comp
+@@ -4,8 +4,8 @@
+ #include "rope_funcs.glsl"
+ 
+ void main() {
+-    const uint i0 = 2*gl_GlobalInvocationID.y;
+-    const uint row = gl_GlobalInvocationID.x + 32768 * gl_GlobalInvocationID.z;
++    const uint i0 = 2*gl_GlobalInvocationID.x;
++    const uint row = gl_GlobalInvocationID.y + 32768 * gl_GlobalInvocationID.z;
+     if (row >= pc.nrows) {
+         return;
+     }
+diff --git a/src/ggml-vulkan/vulkan-shaders/rope_vision.comp b/src/ggml-vulkan/vulkan-shaders/rope_vision.comp
+index ca71efb2..fe122216 100644
+--- a/src/ggml-vulkan/vulkan-shaders/rope_vision.comp
++++ b/src/ggml-vulkan/vulkan-shaders/rope_vision.comp
+@@ -4,8 +4,8 @@
+ #include "rope_funcs.glsl"
+ 
+ void main() {
+-    const uint i0 = 2*gl_GlobalInvocationID.y;
+-    const uint row = gl_GlobalInvocationID.x + 32768 * gl_GlobalInvocationID.z;
++    const uint i0 = 2*gl_GlobalInvocationID.x;
++    const uint row = gl_GlobalInvocationID.y + 32768 * gl_GlobalInvocationID.z;
+     if (row >= pc.nrows) {
+         return;
+     }

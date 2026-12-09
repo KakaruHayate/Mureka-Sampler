@@ -17,6 +17,19 @@ set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 
+# The rope kernel patch (patches/0001-*.patch) is a pure performance fix: without
+# it the Vulkan rope shader uses 32 of 256 threads per workgroup. The build still
+# works, it is just ~4.7x slower in that kernel, so warn instead of failing.
+set(_rope_glsl "${GGML_DIR}/src/ggml-vulkan/vulkan-shaders/rope_head.glsl")
+if(EXISTS "${_rope_glsl}")
+    file(READ "${_rope_glsl}" _rope_src)
+    if(NOT _rope_src MATCHES "local_size_x = 32")
+        message(WARNING
+            "ggml rope patch is NOT applied; the Vulkan rope kernel will be ~4.7x slower.\n"
+            "Run: python tools/apply_ggml_patches.py")
+    endif()
+endif()
+
 add_subdirectory("${GGML_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/ggml" EXCLUDE_FROM_ALL)
 
 add_executable(svs_cli

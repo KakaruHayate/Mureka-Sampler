@@ -93,6 +93,7 @@ Hermitian 对称折进常量矩阵），host 侧只剩 overlap-add：243 ms → 
 
 ```powershell
 git submodule update --init --recursive
+python tools/apply_ggml_patches.py     # 给 ggml 打本地性能补丁（见 patches/）
 cmake -S . -B build/svs -G Ninja -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build build/svs --config Release -j 8
 ```
@@ -175,6 +176,18 @@ A/B 评估。
 串行化、算子融合，以及「只有 FA 的 cm2 kernel」这一假设（把 Turing 上的
 `FA_COOPMAT2` 强制降级到 `FA_SCALAR` 后仍然不一致，且慢 3×）。所以问题在
 coopmat2 matmul 本身，属 upstream 范畴。
+
+### ggml 本地补丁
+
+`patches/` 下的补丁是针对 pristine submodule 的本地改动，用
+`python tools/apply_ggml_patches.py` 应用（幂等，`--check` 只检查状态）。
+目前只有一个，是纯性能修复：
+
+| 补丁 | 改动 | 收益 |
+|---|---|---|
+| `0001-rope-workgroup-occupancy.patch` | Vulkan rope shader 的 workgroup 从 `(1,256)` 改成 `(32,8)`，x/y 角色互换（x=pair、y=row）| rope 605 → 128 µs/次（**4.7×**），约 21 ms/步 |
+
+未打补丁时 CMake 会在 configure 阶段给出 WARNING（仍能构建，只是 rope 慢）。
 
 详见 [NOTES.md](NOTES.md)，其中记录了 20 条实现坑、图优化分析、以及 DBCache
 与本次 coopmat2 排查的完整实测数据。
