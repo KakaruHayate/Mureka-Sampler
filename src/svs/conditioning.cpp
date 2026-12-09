@@ -358,21 +358,24 @@ std::vector<float> MelFrontend::compute(const std::vector<float> & wav) {
 
     std::vector<float> out(static_cast<size_t>(frames) * n_mels);
     std::vector<float> seg(static_cast<size_t>(nfft)), re(static_cast<size_t>(nfft)), im(static_cast<size_t>(nfft));
+    // One magnitude per bin feeds all n_mels filters; it used to be recomputed
+    // inside the mel loop (128x redundant sqrt).
+    std::vector<float> mag(static_cast<size_t>(bins));
     const float norm = 1.0f / std::sqrt(var);
 
     for (int64_t f = 0; f < frames; ++f) {
         const size_t base = static_cast<size_t>(f) * kHop;
         for (int64_t i = 0; i < nfft; ++i) seg[static_cast<size_t>(i)] = y[base + static_cast<size_t>(i)] * hann_w[static_cast<size_t>(i)];
         fft(seg.data(), nullptr, re.data(), im.data(), static_cast<int>(nfft), -1);
-        // magnitude -> mel -> log -> normalize
+        for (int64_t b = 0; b < bins; ++b) {
+            const float rr = re[static_cast<size_t>(b)], ii = im[static_cast<size_t>(b)];
+            mag[static_cast<size_t>(b)] = std::sqrt(rr * rr + ii * ii + 1e-9f);
+        }
+        // mel -> log -> normalize
         for (int m = 0; m < n_mels; ++m) {
             float acc = 0.0f;
             const float * row = mel_basis.data() + static_cast<size_t>(m) * bins;
-            for (int b = 0; b < bins; ++b) {
-                const float mag = std::sqrt(re[static_cast<size_t>(b)] * re[static_cast<size_t>(b)] +
-                                            im[static_cast<size_t>(b)] * im[static_cast<size_t>(b)] + 1e-9f);
-                acc += row[b] * mag;
-            }
+            for (int b = 0; b < bins; ++b) acc += row[b] * mag[static_cast<size_t>(b)];
             out[static_cast<size_t>(f) * n_mels + static_cast<size_t>(m)] = (std::log(std::max(acc, 1e-5f)) - mean) * norm;
         }
     }
