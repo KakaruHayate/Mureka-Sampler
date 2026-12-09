@@ -620,7 +620,34 @@ RoPE，那条经验不适用。
 
 ## 两条新线索的探索结果
 
-### 线索 A：Vocos 的 `conv_direct_1d` —— 目标错了，真正的大头是 host iSTFT
+### 线索 A 续：改用 kissfft（最终方案）
+
+手写版降到 499 ms 后，把变换本体换成 [kissfft](https://github.com/mborgerding/kissfft)
+（BSD-3-Clause，`third_party/kissfft/`，只用到 `kiss_fft.c/h` +
+`_kiss_fft_guts.h` + `kiss_fft_log.h`）。
+
+原因是 1920 = 2⁷·3·5：kissfft 是混合基，只需要一个 radix-3 和一个 radix-5 级，
+而手写版是「128 点 radix-2 + 完整 15 点直接 DFT」，那个展开的 DFT 大约占
+radix-2 部分的 4 倍工作量。plan 分配一次复用到全部 2548 帧。
+
+kissfft 的逆变换用 `exp(+2πikn/N)`（与我们原来的 twiddle 同号）且**不做 1/N
+缩放**，所以 1/n 放在 overlap-add 里乘。因为项目原本是 `project(svs CXX)`，
+CMake 里加了 C 语言并把 `kiss_fft.c` 编进可执行文件。
+
+| 阶段 | 原始 | 手写重写 | **kissfft** |
+|---|---|---|---|
+| iSTFT | 1898.2 ms | 499.1 ms | **242.4 ms（累计 -87%）** |
+| Vocos（32 步）| 2339.7 ms | 1050.7 ms | **631.4 ms（-73%）** |
+| waveform cosine | 0.99992521 | 0.99992521 | **0.99992521** |
+| vocos_spec cosine | 0.99997370 | 0.99997370 | 0.99997370 |
+
+剩下的 242 ms 里，前端 `961 × (exp + cos + sin) × 2548 帧 = 7.3M` 次超越函数
+已经是大头（估算 100–150 ms），变换本体只剩 ~50–80 ms。要继续压得对前端做
+向量化（MSVC 没有 `sincosf`），收益 ~50–90 ms，性价比不高。
+
+缓存路径质量不受影响：cache(32 步) 对 no-cache baseline cosine 0.999002。
+
+### 线索 A 起点：为什么最终没走 `conv_direct_1d`
 
 先测量（`SVS_VOCOS_PROF=1`）：
 

@@ -2,6 +2,7 @@
 #include "vocos.h"
 
 #include "ggml-backend.h"
+#include "kissfft/kiss_fft.h"
 
 #include <chrono>
 #include <cmath>
@@ -176,131 +177,44 @@ std::vector<float> Vocos::decode(const std::vector<float> & mel, int64_t frames,
     }
     std::vector<float> env(static_cast<size_t>(total), 0.0f);
 
-    // inverse real FFT of n = 1920 = 128 * 15. Cooley-Tukey, decimation in time
-    // with stride Q:
-    //   in = i*Q + q,  out = k*P + p
-    //   A[q][p] = sum_i x[i*Q+q] W_P^{i p}                 (P-point IFFT)
-    //   X[k*P+p] = sum_q A[q][p] * W_n^{q p} * W_Q^{q k}    (twiddle + Q-point DFT)
-    // The twiddles are precomputed into flat tables so the hot loop contains no
-    // modulo and reads sequentially along p. The previous version evaluated
-    // `(q*(k*P+p)) % n` on every one of ~73M complex MACs and took 81% of the
-    // whole Vocos stage.
-    std::vector<float> re(static_cast<size_t>(n)), im(static_cast<size_t>(n));
-    const int P = 128, Q = n / P;
-    std::vector<float> wr(static_cast<size_t>(n)), wi(static_cast<size_t>(n));
-    for (int i = 0; i < n; ++i) {
-        const float ang = 2.0f * static_cast<float>(M_PI) * static_cast<float>(i) / static_cast<float>(n);
-        wr[static_cast<size_t>(i)] = std::cos(ang);
-        wi[static_cast<size_t>(i)] = std::sin(ang);
-    }
-    // t1[q][p] = W_n^{q p}   (q*p < Q*P == n, so no reduction needed)
-    std::vector<float> t1r(static_cast<size_t>(Q) * P), t1i(static_cast<size_t>(Q) * P);
-    for (int q = 0; q < Q; ++q)
-        for (int p = 0; p < P; ++p) {
-            const size_t idx = static_cast<size_t>(q) * P + static_cast<size_t>(p);
-            const size_t e = static_cast<size_t>(q) * static_cast<size_t>(p);
-            t1r[idx] = wr[e];
-            t1i[idx] = wi[e];
-        }
-    // t2[k][q] = W_Q^{q k} = W_n^{(q k mod Q) * P}, stored k-major
-    std::vector<float> t2r(static_cast<size_t>(Q) * Q), t2i(static_cast<size_t>(Q) * Q);
-    for (int k = 0; k < Q; ++k)
-        for (int q = 0; q < Q; ++q) {
-            const size_t idx = static_cast<size_t>(k) * Q + static_cast<size_t>(q);
-            const size_t e = static_cast<size_t>(q * k % Q) * P;
-            t2r[idx] = wr[e];
-            t2i[idx] = wi[e];
-        }
-    // Scratch, reused across frames (was allocated inside the per-frame lambda).
-    std::vector<float> Ar(static_cast<size_t>(Q) * P), Ai(static_cast<size_t>(Q) * P);
-    std::vector<float> Tr(static_cast<size_t>(Q) * P), Ti(static_cast<size_t>(Q) * P);
-    std::vector<float> br(static_cast<size_t>(P)), bi(static_cast<size_t>(P));
+    // Inverse FFT of n = 1920 = 2^7 * 3 * 5 via kissfft (BSD-3-Clause).
+    // kissfft is mixed-radix, so 1920 needs one radix-3 and one radix-5 stage
+    // instead of the 128-point radix-2 plus a full 15-point direct DFT that the
+    // hand-rolled version used (that unrolled DFT cost ~4x the radix-2 part).
+    // The plan is allocated once and reused for every frame. kissfft's inverse
+    // uses exp(+2*pi*i*k*n/N), matching our previous twiddles, and does not
+    // scale, so the 1/n is applied in the overlap-add below.
+    kiss_fft_cfg fft_inv = kiss_fft_alloc(static_cast<int>(n), /*inverse=*/1, nullptr, nullptr);
+    if (!fft_inv) throw std::runtime_error("svs: kiss_fft_alloc failed");
+    struct KissPlan {
+        kiss_fft_cfg cfg;
+        ~KissPlan() { if (cfg) kiss_fft_free(cfg); }
+    } kiss_plan{fft_inv};
+    std::vector<kiss_fft_cpx> cspec(static_cast<size_t>(n)), ctime(static_cast<size_t>(n));
     const float inv_n = 1.0f / static_cast<float>(n);
-
-    const auto ifft_inplace = [&](std::vector<float> & xr, std::vector<float> & xi) {
-        // stage 1: Q blocks of P-point inverse FFT
-        for (int q = 0; q < Q; ++q) {
-            for (int i = 0; i < P; ++i) {
-                br[static_cast<size_t>(i)] = xr[static_cast<size_t>(q) + static_cast<size_t>(i) * Q];
-                bi[static_cast<size_t>(i)] = xi[static_cast<size_t>(q) + static_cast<size_t>(i) * Q];
-            }
-            for (int i = 1, j = 0; i < P; ++i) {
-                int bit = P >> 1;
-                for (; j & bit; bit >>= 1) j ^= bit;
-                j ^= bit;
-                if (i < j) {
-                    std::swap(br[static_cast<size_t>(i)], br[static_cast<size_t>(j)]);
-                    std::swap(bi[static_cast<size_t>(i)], bi[static_cast<size_t>(j)]);
-                }
-            }
-            for (int len = 2; len <= P; len <<= 1) {
-                const int half = len / 2;
-                const int step = n / len;
-                for (int i = 0; i < P; i += len) {
-                    for (int k = 0; k < half; ++k) {
-                        const size_t tw = static_cast<size_t>(k * step);
-                        const float c = wr[tw], s = wi[tw];
-                        const size_t a = static_cast<size_t>(i + k), b = a + static_cast<size_t>(half);
-                        const float ur = br[a], ui = bi[a];
-                        const float vr = br[b] * c - bi[b] * s;
-                        const float vi = br[b] * s + bi[b] * c;
-                        br[a] = ur + vr; bi[a] = ui + vi;
-                        br[b] = ur - vr; bi[b] = ui - vi;
-                    }
-                }
-            }
-            for (int i = 0; i < P; ++i) {
-                const size_t d = static_cast<size_t>(q) * P + static_cast<size_t>(i);
-                Ar[d] = br[static_cast<size_t>(i)];
-                Ai[d] = bi[static_cast<size_t>(i)];
-            }
-        }
-        // twiddle by W_n^{q p}
-        for (size_t i = 0; i < static_cast<size_t>(Q) * P; ++i) {
-            Tr[i] = Ar[i] * t1r[i] - Ai[i] * t1i[i];
-            Ti[i] = Ar[i] * t1i[i] + Ai[i] * t1r[i];
-        }
-        // stage 2: Q-point DFT over q, inner loop contiguous along p
-        for (int k = 0; k < Q; ++k) {
-            float * orow = &xr[static_cast<size_t>(k) * P];
-            float * oim  = &xi[static_cast<size_t>(k) * P];
-            for (int p = 0; p < P; ++p) { orow[p] = 0.0f; oim[p] = 0.0f; }
-            for (int q = 0; q < Q; ++q) {
-                const float c = t2r[static_cast<size_t>(k) * Q + static_cast<size_t>(q)];
-                const float s = t2i[static_cast<size_t>(k) * Q + static_cast<size_t>(q)];
-                const float * tr = &Tr[static_cast<size_t>(q) * P];
-                const float * ti = &Ti[static_cast<size_t>(q) * P];
-                for (int p = 0; p < P; ++p) {
-                    orow[p] += tr[p] * c - ti[p] * s;
-                    oim[p]  += tr[p] * s + ti[p] * c;
-                }
-            }
-            for (int p = 0; p < P; ++p) { orow[p] *= inv_n; oim[p] *= inv_n; }
-        }
-    };
 
     for (int64_t f = 0; f < frames; ++f) {
         const float * row = spec.data() + static_cast<size_t>(f) * 2 * bins;
         for (int64_t b = 0; b < bins; ++b) {
             const float mag   = std::exp(std::min(row[b], 100.0f));
             const float phase = row[bins + b];
-            re[static_cast<size_t>(b)] = mag * std::cos(phase);
-            im[static_cast<size_t>(b)] = mag * std::sin(phase);
+            cspec[static_cast<size_t>(b)].r = mag * std::cos(phase);
+            cspec[static_cast<size_t>(b)].i = mag * std::sin(phase);
         }
         for (int64_t b = bins; b < n; ++b) {
             // Hermitian extension
             const int64_t src = n - b;
-            re[static_cast<size_t>(b)] =  re[static_cast<size_t>(src)];
-            im[static_cast<size_t>(b)] = -im[static_cast<size_t>(src)];
+            cspec[static_cast<size_t>(b)].r =  cspec[static_cast<size_t>(src)].r;
+            cspec[static_cast<size_t>(b)].i = -cspec[static_cast<size_t>(src)].i;
         }
-        ifft_inplace(re, im);
+        kiss_fft(fft_inv, cspec.data(), ctime.data());
 
         const size_t base = static_cast<size_t>(f) * hop;
         for (int64_t i = 0; i < n; ++i) {
             const size_t at = base + static_cast<size_t>(i);
             if (at >= audio.size()) break;
             const float w = win[static_cast<size_t>(i)];
-            audio[at] += re[static_cast<size_t>(i)] * w;
+            audio[at] += ctime[static_cast<size_t>(i)].r * inv_n * w;
             env[at]   += w * w;
         }
     }
