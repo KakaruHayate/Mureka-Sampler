@@ -451,6 +451,74 @@ lane 1 的前缀区间现在在 attention 里已经不算了，但**融合序列
 
 ---
 
+## 参考 gsv.cpp 的优化（进行中）
+
+`_research/gsv.cpp`（`KakaruHayate/gsv.cpp`，GPT-SoVITS v5 的 ggml 实现，同 owner）
+里有三个可借鉴项，按收益排序：
+
+### 1. uncond 复用（已实现管线，**默认关闭，有 bug 待修**）
+
+`gsv_dit.cpp:1452-1467`：pos 分支每步必算，neg 只在偶数步算，奇数步
+复用（`ur=1`）或线性外推 `neg_k = 2*neg[k-1] - neg[k-2]`（`ur=2`）。
+它自己的实测（`docs/benchmark.md:80-81`）：
+
+| 档位 | mel relL1 | mel corr | DiT 耗时 |
+|---|---|---|---|
+| `uncond_reuse=1` | 4.2e-3 | 0.99999 | -30% |
+| `uncond_reuse=2` | 2.6e-3 | 0.99999 | -28% |
+
+**本仓库已实现**：新增 `GraphMode::Pos`（只含 lane 0 的 T 长度图）+
+`--uncond-reuse N` + 采样循环里的奇偶调度。
+
+**但是有 bug**：`SVS_CHECK_POS=1` 打开校验后，pos 图的 lane 0 与 full 图
+lane 0 **不一致**：
+
+```
+[check-pos] step=1 max|lane0 diff|=2.200e+00
+[check-pos] step=3 max|lane0 diff|=5.958e+00
+```
+
+已核对过没问题的项：融合序列的 lane-major 切分、rope 位置（lane 0 的
+ramp 就是 `rope_pos_[0..T)`）、cond 构造、`attn_one(0, T)` 切片、
+`end_layer`（曾错在 `(mode==Full) ? kLayers : fn_blocks`，Pos 只跑了 2 层，
+已修）、层内算子都是逐 token 独立的。**剩下未定位。**
+
+实测复用质量（4 步）：`ur=1` cosine 0.848 / relL1 1.02；`ur=2` 0.772 / 0.76。
+远差于 gsv.cpp 的 4e-3 —— 但既然 pos 图本身就不对，这些数字不反映复用本身
+的代价。
+
+**当前状态**：`uncond_reuse` 默认 0（关闭），默认路径对拍不受影响。
+
+### 2. DBCache 的 `max_accum` + `downsample`（未做）
+
+`gsv_dit.h:29-37` 的完整参数表里有我们没有的两项：
+- `dbcache_max_accum`：累积残差阈值，防止连续命中让误差累积
+- `dbcache_downsample`（生产值 4）：Fn 残差缓冲的时间下采样
+
+它的生产配置是 `Fn=8, threshold=0.02, warmup=8, downsample=4`，命中率 26.6%。
+
+### 3. ggml-audio-patch 的融合算子（未做）
+
+`patches/0001-ggml-audio-patch-port-on-llamacpp.patch`（327 KB）。提供
+`ggml_layernorm_affine`（`norm → add → mul → add` → 1 节点）、
+`ggml_add_act`（bias+激活，含 mish）、`conv_pos`，**都带 Vulkan shader**
+（CI 用 lavapipe 覆盖，`test_add_act.cpp` max|diff| 2.4e-7）。
+它对自己的 DiT 实测 -12.6%。
+
+> 更正 M0 阶段的调研笔记：当时记「Supertonic 融合算子没有 Vulkan shader，
+> 不值得回移」，这是错的。
+
+对我们的预期收益有限：`adaptive_rms` 只有 `rms_norm → mul` 两步，而
+ggml-vulkan 自身有 RMS_NORM+MUL 融合，perf log 里 45 次 RMS_NORM 合计 7.7 ms/步。
+
+### 不适用的一条
+
+gsv.cpp 的 RoPE **只作用于 head 0**（`// RoPE (只作用于 head 0 = q/k 的前 64 维)`），
+所以它说的「RoPE fusion -12.6%」其实主要来自 adaLN 融合。SoulX-Singer 是全头
+RoPE，那条经验不适用。
+
+---
+
 ## 图优化缺口（用户关注点）
 
 ### 缺口 ①：`cond_mlp` 每步重算
