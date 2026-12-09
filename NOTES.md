@@ -618,6 +618,62 @@ RoPE，那条经验不适用。
 
 ---
 
+## 融合序列 2T → T+L（"CONT/CONCAT" 那条的根治）
+
+lane 1（uncond）原本带一个 P 长的零前缀，**唯一用途是被 mask 掉**——attention 早就
+跳过它了。把它从融合序列里彻底删掉：
+
+```
+之前:  [ lane0: ref|latent (T) | lane1: zeros|latent (T) ]   = 2T = 5738
+之后:  [ lane0: ref|latent (T) | lane1: latent (L)     ]   = T+L = 5417
+```
+
+带来的简化与收益：
+
+- **所有线性算子少 5.6% 的 token**（matmul / norm / rope / glu / add）
+- attention 重组从 **2 次 concat 变 1 次**，且 `scale(o0,0)` 造零前缀的 hack 消失
+- head 取每 lane 的 target 变成**一段连续切片** `[P, P+2L)`：因为 lane 1 现在紧接
+  lane 0 的末尾，`reshape_3d` 直接得到 `{128, L, 2}` 的 lane-major 布局
+- 参考路径（`--explicit-attn` / `--fused-attn`）的 mask 退化成纯块对角
+
+实测（2 步 profile）：
+
+| | 之前 | 之后 |
+|---|---|---|
+| `CONCAT` | 90 calls / 14.5 ms | **46 calls / 7.8 ms** |
+| `CONT` | 570 calls / 27 ms | **44 calls / 0.9 ms** |
+| 总算子调用 | 1365 | **1103** |
+| gate_up matmul | `n=5738` | `n=5417`（-3%） |
+| 32 步 denoise（缓存） | 15450 ms | **13348 ms** |
+
+32 步那 13.6% 里含机器抖动（同配置重复测能差 20%），但算子级数字和 `n` 的变化是
+确定的。缓存质量不变：cosine 0.999000（改前 0.999002）；velocity 逐位一致
+（0.99999582 / 0.99999282），等长用例还略好（0.99999826 / 0.99999863）。
+
+**踩到的两个坑**：TaylorSeer 的 host 侧合并循环和 `span` 都是按旧的「每 lane T 个
+token」写的，改完融合长度后 `h_rm_comb`/`rm_pred_buf` 越界断言。两处都要跟着
+span 一起改成 `T+L`。
+
+## `RMS_NORM_MUL` 融合：找到根因，但仍拿不下
+
+`ggml_can_fuse_subgraph` 末尾有一条容易忽略的规则：
+
+```c
+// external view sources are allowed only for weight tensors, which are constant
+struct ggml_tensor * view_src = node->view_src;
+while (view_src) {
+    if (ggml_node_list_find_tensor(...) == -1 && !ggml_is_constant(view_src)) return false;
+    view_src = view_src->view_src;
+}
+```
+
+我们的 scale 是 `ggml_view_2d(bank, ...)`（`bank` 是每步由图内 GEMM 算出的节点），
+view 链指向非恒定张量 → 拒。改成 `ggml_cont(view)`（`view_src == NULL`）后**依然
+不触发**，说明还有别的未公开条件。已回退成无拷贝的 view 写法（省 45 次 4 KB 拷贝）。
+
+结论：这条约 9.6 ms/步的收益在不改后端的前提下拿不到，除非让 scale 变成真正的
+模型常量（那要么改算法，要么接受每步 1024×4096 的逐元素缩放，都不划算）。
+
 ## iSTFT 搬到 GPU（用现有算子，不 fork ggml）
 
 上游有一个「给 ggml 加 `GGML_OP_ISTFT`」的 PR

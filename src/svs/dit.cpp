@@ -187,16 +187,12 @@ ggml_tensor * self_attn(ggml_context * ctx, ggml_tensor * x, ggml_tensor * kq_ma
         return ggml_mul_mat(ctx, m.w.get(lp + "self_attn.o_proj.weight"), attn_one(0, n_total));
     }
 
-    const int64_t n_lane = n_total / 2;
-    ggml_tensor * o0 = attn_one(0, n_lane);                   // {kHidden, T}
-    ggml_tensor * o1 = attn_one(n_lane + n_prompt, n_target);  // {kHidden, L}
-
-    // Rebuild {kHidden, 2T}: lane 0, then zeros standing in for lane 1's
-    // (unused) prefix region, then lane 1's target region. The zeros are
-    // scaled from o0 so they come from initialised data (0 * garbage is not 0).
-    ggml_tensor * zp = ggml_scale(ctx, ggml_view_2d(ctx, o0, kHidden, n_prompt, o0->nb[1], 0), 0.0f);
-    ggml_tensor * cat = n_prompt > 0 ? ggml_concat(ctx, o0, zp, 1) : o0;       // {kHidden, T}
-    cat = ggml_concat(ctx, cat, o1, 1);                                        // {kHidden, 2T}
+    // Lane 0 is [0, T) and lane 1 is [T, T+L), so the two attention results sit
+    // back to back and one concat rebuilds the fused sequence.
+    const int64_t n_lane0 = n_prompt + n_target;                              // T
+    ggml_tensor * o0 = attn_one(0, n_lane0);                                  // {kHidden, T}
+    ggml_tensor * o1 = attn_one(n_lane0, n_target);                            // {kHidden, L}
+    ggml_tensor * cat = ggml_concat(ctx, o0, o1, 1);                           // {kHidden, T+L}
     return ggml_mul_mat(ctx, m.w.get(lp + "self_attn.o_proj.weight"), cat);
 }
 
@@ -418,7 +414,11 @@ GraphHandles Dit::Impl::build_graph(GraphMode mode, int64_t fn_blocks) {
     // unrelated constant data while the pos graph's was correct, so the ref
     // leaf was evidently not surviving. Assembling on the host removes both
     // the leaf-lifetime question and the two concat kernels.
-    const int64_t NF = single_lane ? T : N;
+    // Two lanes are laid out back to back: lane 0 is [ref|latent] (T tokens)
+    // and lane 1 is just [latent] (L tokens). Lane 1 used to carry a zero
+    // prefix of the same length as the prompt purely so a mask could hide it;
+    // dropping it shortens every linear op by P tokens (5.6% at T=2869).
+    const int64_t NF = single_lane ? T : (T + L);
     ggml_tensor * xin = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kMelDim, NF);
     ggml_tensor * tt  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, kHidden);
     ggml_set_input(xin);
@@ -439,19 +439,18 @@ GraphHandles Dit::Impl::build_graph(GraphMode mode, int64_t fn_blocks) {
     if (single_lane) {
         c = ggml_cont(ctx, ggml_reshape_2d(ctx, cond_proj, kHidden, T));      // {1024, T}
     } else {
-        ggml_tensor * c0 = ggml_reshape_3d(ctx, cond_proj, kHidden, T, 1);
         ggml_tensor * c1 = ggml_repeat(ctx, ggml_reshape_3d(ctx, uncond_vec, kHidden, 1, 1),
-                                       ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kHidden, T, 1));
-        ggml_tensor * cc = ggml_concat(ctx, c0, c1, 2);                       // {1024, T, 2}
-        c = ggml_cont(ctx, ggml_reshape_2d(ctx, cc, kHidden, N));
+                                       ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kHidden, L, 1));
+        c = ggml_cont(ctx, ggml_concat(ctx, ggml_cont(ctx, ggml_reshape_2d(ctx, cond_proj, kHidden, T)),
+                                       ggml_reshape_2d(ctx, c1, kHidden, L), 1));   // {1024, T+L}
     }
     h = ggml_add(ctx, h, c);
     ggml_tensor * h_embed = h;
     // SVS_CHECK_POS probes: bisect the Pos graph against lane 0 of Full.
     const bool dbg_probe = std::getenv("SVS_CHECK_POS") != nullptr;
     if (dbg_probe) {
-        g.dbg_x     = ggml_cont(ctx, ggml_reshape_2d(ctx, x, kMelDim, single_lane ? T : N));
-        g.dbg_c     = ggml_cont(ctx, ggml_reshape_2d(ctx, c, kHidden, single_lane ? T : N));
+        g.dbg_x     = ggml_cont(ctx, ggml_reshape_2d(ctx, x, kMelDim, NF));
+        g.dbg_c     = ggml_cont(ctx, ggml_reshape_2d(ctx, c, kHidden, NF));
         g.dbg_embed = ggml_cont(ctx, h);
         ggml_set_output(g.dbg_x); ggml_set_output(g.dbg_c); ggml_set_output(g.dbg_embed);
     }
@@ -475,9 +474,11 @@ GraphHandles Dit::Impl::build_graph(GraphMode mode, int64_t fn_blocks) {
         // weight. The Vulkan RMS_NORM+MUL fusion only accepts the adjacency and
         // shapes of that pattern, and with a {kHidden, 1} operand it silently
         // declined, leaving the scale as a separate MUL kernel (9.6 ms/step).
-        // No ggml_cont: the {kHidden, 1} view of the bank row-block has
-        // nb[1] == kHidden*4, so it is already contiguous (ne[1] == 1) and the
-        // copy was pure overhead -- 45 per step.
+        // A plain view: nb[1] == kHidden*4 and ne[1] == 1, so it is already
+        // contiguous and copying it would be pure overhead (45 per step).
+        // (Tried ggml_cont here too, to satisfy ggml_can_fuse_subgraph's view_src
+        // rule, but RMS_NORM+MUL still declines -- the check has further
+        // conditions we could not satisfy with a per-step computed scale.)
         return ggml_reshape_1d(ctx, v, kHidden);                              // {1024}
     };
 
@@ -489,7 +490,7 @@ GraphHandles Dit::Impl::build_graph(GraphMode mode, int64_t fn_blocks) {
     for (int64_t li = 0; li < end_layer; ++li) {
         const std::string lp = "dit.layers." + std::to_string(li) + ".";
         ggml_tensor * n  = adaptive_rms(ctx, h, scale_at(2 * li));
-        h = ggml_add(ctx, h, self_attn(ctx, n, kq_mask, rope_pos, model, lp, single_lane ? T : N, P, L,
+        h = ggml_add(ctx, h, self_attn(ctx, n, kq_mask, rope_pos, model, lp, NF, P, L,
                                   opt.explicit_attn, opt.fused_attn));
         ggml_tensor * n2 = adaptive_rms(ctx, h, scale_at(2 * li + 1));
         h = ggml_add(ctx, h, swiglu_ffn(ctx, n2, model, lp));
@@ -519,10 +520,11 @@ GraphHandles Dit::Impl::build_graph(GraphMode mode, int64_t fn_blocks) {
         pred = ggml_view_2d(ctx, o, kMelDim, L, o->nb[1], P * o->nb[1]);
         pred = ggml_cont(ctx, pred);
     } else {
-        // {128, L, 2}
-        ggml_tensor * p3 = ggml_cont(ctx, ggml_reshape_3d(ctx, o, kMelDim, T, 2));
-        pred = ggml_view_3d(ctx, p3, kMelDim, L, 2, p3->nb[1], p3->nb[2], P * p3->nb[1]);
-        pred = ggml_cont(ctx, pred);
+        // o is {kMelDim, T+L}: lane 0's target is [P, T) and lane 1 occupies
+        // [T, T+L), so [P, P+2L) is contiguous and reshapes to {kMelDim, L, 2}.
+        ggml_tensor * p2 = ggml_cont(ctx, ggml_view_2d(ctx, o, kMelDim, 2 * L,
+                                                       o->nb[1], static_cast<size_t>(P) * o->nb[1]));
+        pred = ggml_cont(ctx, ggml_reshape_3d(ctx, p2, kMelDim, L, 2));
     }
     ggml_set_output(pred);
     g.pred = pred;
@@ -577,20 +579,22 @@ void Dit::prepare(const std::vector<float> & cond, int64_t prompt_frames, int64_
         ip.no_alloc   = true;
         s.ctx_io = ggml_init(ip);
 
-        const int64_t N = 2 * T;
+        const int64_t N = 2 * T;               // only the reference flat-mask path
+        const int64_t Lc = target_frames;
+        const int64_t NF = T + Lc;
         s.cond_proj = ggml_new_tensor_2d(s.ctx_io, GGML_TYPE_F32, kHidden, T);
         s.uncond_vec = ggml_new_tensor_1d(s.ctx_io, GGML_TYPE_F32, kHidden);
-        s.rope_pos_ = ggml_new_tensor_1d(s.ctx_io, GGML_TYPE_I32, N);
+        s.rope_pos_ = ggml_new_tensor_1d(s.ctx_io, GGML_TYPE_I32, NF);
         // The default path runs two maskless flash-attention calls, so no mask
         // tensor exists at all. Only the two reference paths (explicit softmax
         // and the fused A/B variant) need the flat {2T, 2T} plane.
         const bool flat_mask = s.opt.explicit_attn || s.opt.fused_attn;
-        s.kq_mask = flat_mask ? ggml_new_tensor_2d(s.ctx_io, GGML_TYPE_F16, N, N)
+        s.kq_mask = flat_mask ? ggml_new_tensor_2d(s.ctx_io, GGML_TYPE_F16, NF, NF)
                               : nullptr;
 
         // DBCache device buffer. Allocated unconditionally so the io buffer
         // layout is identical in cache and non-cache runs.
-        s.rm_pred_buf = ggml_new_tensor_2d(s.ctx_io, GGML_TYPE_F32, kHidden, N);
+        s.rm_pred_buf = ggml_new_tensor_2d(s.ctx_io, GGML_TYPE_F32, kHidden, NF);
         s.buf_io = ggml_backend_alloc_ctx_tensors(s.ctx_io, s.backend);
         if (!s.buf_io) throw std::runtime_error("svs: dit io alloc failed");
 
@@ -598,25 +602,25 @@ void Dit::prepare(const std::vector<float> & cond, int64_t prompt_frames, int64_
         //   lane 0 (cond)   : [0, T)   -- reference feeds [prompt | xt]
         //   lane 1 (uncond) : [0, L)   -- reference feeds [xt] alone, so its
         //                     target frames start at 0, NOT at P.
-        std::vector<int32_t> pos(static_cast<size_t>(N));
+        std::vector<int32_t> pos(static_cast<size_t>(NF));
         for (int64_t i = 0; i < T; ++i) pos[static_cast<size_t>(i)] = static_cast<int32_t>(i);
-        for (int64_t i = 0; i < T; ++i) {
-            pos[static_cast<size_t>(T + i)] = static_cast<int32_t>(i < prompt_frames ? i : i - prompt_frames);
-        }
+        // lane 1 starts at token T and is only its target, so its ramp is [0, L)
+        for (int64_t i = 0; i < Lc; ++i) pos[static_cast<size_t>(T + i)] = static_cast<int32_t>(i);
         ggml_backend_tensor_set(s.rope_pos_, pos.data(), 0, pos.size() * sizeof(int32_t));
 
         // Flat additive key mask, only for the reference paths.
         //   lane 0 rows: may attend to all of lane 0
         //   lane 1 rows: may attend only to lane 1's target columns [T+P, 2T)
         if (flat_mask) {
-            std::vector<ggml_fp16_t> mh(static_cast<size_t>(N) * N);
-            for (int64_t r = 0; r < N; ++r) {
+            // Block diagonal over [lane 0 | lane 1]; neither lane has a prefix to
+            // hide any more, so cross-lane blocking is the whole mask.
+            std::vector<ggml_fp16_t> mh(static_cast<size_t>(NF) * NF);
+            for (int64_t r = 0; r < NF; ++r) {
                 const bool r_neg = r >= T;
-                for (int64_t c = 0; c < N; ++c) {
+                for (int64_t c = 0; c < NF; ++c) {
                     const bool c_neg = c >= T;
-                    bool blocked = (r_neg != c_neg);                               // no cross-lane attention
-                    if (r_neg && c_neg && (c - T) < prompt_frames) blocked = true; // uncond sees no prefix
-                    mh[static_cast<size_t>(r) * N + c] =
+                    const bool blocked = (r_neg != c_neg);
+                    mh[static_cast<size_t>(r) * NF + c] =
                         blocked ? ggml_fp32_to_fp16(kNegInf) : ggml_fp16_t(0);
                 }
             }
@@ -634,7 +638,7 @@ void Dit::prepare(const std::vector<float> & cond, int64_t prompt_frames, int64_
         // every alloc_graph remaps the buffer and invalidates the tensor
         // addresses of graphs allocated earlier.
         if (s.opt.cache) {
-            const size_t span = static_cast<size_t>(2 * T) * static_cast<size_t>(kHidden);
+            const size_t span = static_cast<size_t>(T + s.target_frames) * static_cast<size_t>(kHidden);
             s.h_rm_comb.assign(span, 0.0f);
             // One buffer for the fused {kHidden, 2T} residual, not one per lane:
             // the two lanes were always written with identical data and only
@@ -678,7 +682,7 @@ void Dit::prepare(const std::vector<float> & cond, int64_t prompt_frames, int64_
 // avoids re-zeroing 2.9 MB on every step.
 void Dit::Impl::fill_xin(const std::vector<float> & latent, std::vector<float> & out) const {
     const int64_t T = total, L = target_frames, P = prompt_frames;
-    const size_t need = static_cast<size_t>(2 * T) * kMelDim;
+    const size_t need = static_cast<size_t>(T + L) * kMelDim;
     if (out.size() != need) {
         out.assign(need, 0.0f);
         if (!ref_mel_host.empty())
@@ -687,7 +691,7 @@ void Dit::Impl::fill_xin(const std::vector<float> & latent, std::vector<float> &
     for (int64_t c = 0; c < L; ++c) {
         std::memcpy(&out[static_cast<size_t>(P + c) * kMelDim],
                     &latent[static_cast<size_t>(c) * kMelDim], kMelDim * sizeof(float));
-        std::memcpy(&out[static_cast<size_t>(T + P + c) * kMelDim],
+        std::memcpy(&out[static_cast<size_t>(T + c) * kMelDim],
                     &latent[static_cast<size_t>(c) * kMelDim], kMelDim * sizeof(float));
     }
 }
@@ -725,7 +729,7 @@ std::vector<float> Dit::sample(const std::vector<float> & noise, DitStats * stat
     const float h = 1.0f / static_cast<float>(s.opt.steps);
     const bool guided = s.opt.guidance > 0.0f;
     const size_t lane = static_cast<size_t>(L) * kMelDim;
-    const size_t span = static_cast<size_t>(2 * T) * static_cast<size_t>(kHidden);
+    const size_t span = static_cast<size_t>(T + s.target_frames) * static_cast<size_t>(kHidden);
     const int64_t last = s.opt.steps - 1;
 
     std::vector<float> xt = noise;
@@ -851,13 +855,10 @@ std::vector<float> Dit::sample(const std::vector<float> & noise, DitStats * stat
             // ---- cached step: embed + Fn + TaylorSeer residual + head ----
             const float k = static_cast<float>(step - s.anchor_step);
             auto t_a = clk();
-            for (int l = 0; l < 2; ++l) {
-                const size_t base = static_cast<size_t>(l) * static_cast<size_t>(T) *
-                                    static_cast<size_t>(kHidden);
-                const size_t n = static_cast<size_t>(T) * static_cast<size_t>(kHidden);
-                for (size_t i = 0; i < n; ++i)
-                    s.h_rm_comb[base + i] = s.h_rm[base + i] + k * s.h_rm_delta[base + i];
-            }
+            // One fused buffer now: lane 0 is [0, T) and lane 1 is [T, T+L), so
+            // the TaylorSeer combination is a single pass over the whole span.
+            for (size_t i = 0; i < span; ++i)
+                s.h_rm_comb[i] = s.h_rm[i] + k * s.h_rm_delta[i];
             auto t_b = clk();
             ggml_backend_tensor_set(s.rm_pred_buf, s.h_rm_comb.data(), 0, span * sizeof(float));
             s.fill_xin(xt, xin);
