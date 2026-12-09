@@ -62,13 +62,16 @@ ggml_tensor * adaptive_rms(ggml_context * ctx, ggml_tensor * x, ggml_tensor * sc
 }
 
 ggml_tensor * swiglu_ffn(ggml_context * ctx, ggml_tensor * x, const Model & m, const std::string & lp) {
-    ggml_tensor * gate = ggml_mul_mat(ctx, m.w.get(lp + "mlp.gate_proj.weight"), x);
-    ggml_tensor * up   = ggml_mul_mat(ctx, m.w.get(lp + "mlp.up_proj.weight"),   x);
-    // ggml_swiglu_split fuses silu(gate) * up into ONE Vulkan GLU kernel
-    // (GGML_OP_GLU, swiglu.comp computes a/(1+exp(-a))*b). The old
-    // ggml_mul(ggml_silu(gate), up) cost two kernels and streamed an extra
-    // {4096, 2T} intermediate; SILU alone measured 20.9 ms per full step.
-    ggml_tensor * h    = ggml_swiglu_split(ctx, gate, up);
+    // gate and up are merged into ONE {kHidden, 2*kFfn} weight (tools/repack_svsw.py,
+    // or export_svs.py for fresh exports), so this is a single matmul producing
+    // {2*kFfn, n} followed by ggml_swiglu, which splits ne0 in half and computes
+    // silu(gate) * up inside one GLU kernel.
+    //
+    // Two-separate-matmuls + ggml_mul(ggml_silu(gate), up) cost 3 kernels and
+    // streamed an extra {kFfn, 2T} intermediate; SILU alone measured 20.9 ms per
+    // full step.
+    ggml_tensor * gu = ggml_mul_mat(ctx, m.w.get(lp + "mlp.gate_up_proj.weight"), x);  // {2*kFfn, n}
+    ggml_tensor * h  = ggml_swiglu(ctx, gu);                                          // {kFfn, n}
     return ggml_mul_mat(ctx, m.w.get(lp + "mlp.down_proj.weight"), h);
 }
 
@@ -163,13 +166,19 @@ ggml_tensor * self_attn(ggml_context * ctx, ggml_tensor * x, ggml_tensor * kq_ma
                                 t->nb[1], t->nb[2], t->nb[3],
                                 static_cast<size_t>(off) * t->nb[2]);
         };
-        ggml_tensor * q3 = ggml_cont(ctx, ggml_permute(ctx, slice(q), 0, 2, 1, 3)); // {hd, n, heads, 1}
-        ggml_tensor * k3 = ggml_cont(ctx, ggml_permute(ctx, slice(k), 0, 2, 1, 3));
-        ggml_tensor * v3 = ggml_cont(ctx, ggml_permute(ctx, slice(v), 0, 2, 1, 3));
+        // flash_attn_ext places no contiguity requirement on q/k/v (only the
+        // mask must be contiguous), so keep the permuted views and let the
+        // kernel read them with strides instead of materialising 3 copies.
+        ggml_tensor * q3 = ggml_permute(ctx, slice(q), 0, 2, 1, 3);            // {hd, n, heads, 1}
+        ggml_tensor * k3 = ggml_permute(ctx, slice(k), 0, 2, 1, 3);
+        ggml_tensor * v3 = ggml_permute(ctx, slice(v), 0, 2, 1, 3);
         ggml_tensor * fa = ggml_flash_attn_ext(ctx, q3, k3, v3, nullptr,
                                                1.0f / std::sqrt(static_cast<float>(kHeadDim)), 0.0f, 0.0f);
         // {hd, heads, n, 1}: (hd, heads) are adjacent, so this flattens to kHidden
-        return ggml_cont_2d(ctx, ggml_cont(ctx, fa), kHidden, n);              // {kHidden, n}
+        // fa is already {hd, heads, n, 1} contiguous, so flattening (hd, heads)
+        // is a pure reshape view -- both the inner cont and the outer cont_2d
+        // were copies.
+        return ggml_reshape_2d(ctx, fa, kHidden, n);                           // {kHidden, n}
     };
 
     if (single_lane) {
@@ -466,7 +475,10 @@ GraphHandles Dit::Impl::build_graph(GraphMode mode, int64_t fn_blocks) {
         // weight. The Vulkan RMS_NORM+MUL fusion only accepts the adjacency and
         // shapes of that pattern, and with a {kHidden, 1} operand it silently
         // declined, leaving the scale as a separate MUL kernel (9.6 ms/step).
-        return ggml_reshape_1d(ctx, ggml_cont(ctx, v), kHidden);               // {1024}
+        // No ggml_cont: the {kHidden, 1} view of the bank row-block has
+        // nb[1] == kHidden*4, so it is already contiguous (ne[1] == 1) and the
+        // copy was pure overhead -- 45 per step.
+        return ggml_reshape_1d(ctx, v, kHidden);                              // {1024}
     };
 
     // Only the cached graph stops early; Full and Pos both run every layer.

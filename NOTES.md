@@ -618,6 +618,82 @@ RoPE，那条经验不适用。
 
 ---
 
+## FFN 与 elementwise 优化（已完成）
+
+DiT 的 FFN 是标准 **SwiGLU**：`down(silu(gate(x)) * up(x))`。原来写成
+`ggml_mul(ggml_silu(gate), up)`，是 2 个 kernel + 1 份 `{4096, 2T}` 中间张量。
+
+**(a) 合并 gate/up 权重 + `ggml_swiglu`**
+
+ggml 0.19 有 `ggml_swiglu(a)`（单张量，按 ne0 对半切）和 `ggml_swiglu_split(a,b)`
+（双张量），都映射到后端的 `GGML_OP_GLU` pipeline（`swiglu.comp` 算
+`a/(1+exp(-a))*b`）。
+
+先做的是 `ggml_swiglu_split`，省掉 SILU 内核：
+
+| op | 改前 | `swiglu_split` 后 |
+|---|---|---|
+| SILU | 29.3 ms / 52 calls | 10.9 ms / 8 calls |
+| MUL | 49.4 ms / 158 calls | 17.5 ms / 114 calls |
+| GLU | — | 27.8 ms / 44 calls |
+
+再合并权重（`tools/repack_svsw.py --gate-up`），把两次 `m=4096` 的 matmul 变成
+一次 `m=8192`：
+
+```
+MUL_MAT f16 m=8192 n=5738 k=1024: 22 x 7096 us = 156 ms  (13560 GFLOPS)
+   （原 m=4096: 44 x 3872 us = 170 ms, 12424 GFLOPS）
+```
+
+**注意容器布局**：线性权重存成 `{ne0 = in, ne1 = out}`，所以合并是 **ne1 翻倍、
+数据按块直接串接**（不是按行交错）。`mul_mat` 输出 `{8192, n}` 后
+`ggml_swiglu` 按 ne0 对半切，正好是 gate|up。
+
+**(b) `adaptive_rms` 里多余的 `ggml_repeat`**
+
+```cpp
+ggml_mul(ctx, ggml_rms_norm(ctx, x), ggml_repeat(ctx, scale, n))   // repeat 多余
+```
+
+`ggml_mul` 内部就是 `GGML_ASSERT(ggml_can_repeat(b, a))`，**原生支持广播**。
+那个 repeat 把 1024 向量物化成 `{1024, 2T}` 的 23.5 MB 张量，每层一次：
+
+| | 改前 | 改后 |
+|---|---|---|
+| REPEAT | 22.7 ms / 115 calls | **1.9 ms / 25 calls** |
+
+**(c) CONT 去掉冗余拷贝**
+
+- `attn_one` 里 `ggml_permute` 之后不需要 `ggml_cont`：`flash_attn_ext` 对 q/k/v
+  **没有连续性要求**（只有 mask 要求连续），后端按 stride 读。
+- `attn_one` 返回处的 `ggml_cont_2d(ggml_cont(fa), ...)` 双重拷贝都不必要：
+  `fa` 本身连续，展平 `(hd, heads)` 是纯 reshape view。
+- `scale_at` 的 `ggml_cont` 不必要：`{kHidden, 1}` 的 bank 视图（nb[1] = kHidden*4）
+  在 ne1==1 时本来就是连续的。
+
+| | 改前 | 去掉前两项后 |
+|---|---|---|
+| CONT | 27.3 ms / 570 calls | **10.8 ms / 218 calls** |
+
+第三项（`attn_one` 返回处那 2 个冗余 cont）是之后才改的：每次 `attn_one` 调用
+少 2 个 cont，即每步 44 次调用少 88 个。这一项**没有单独再测**，只验证了数值
+不变。
+
+**(d) 试过但没成功：`RMS_NORM_MUL` 融合**
+
+理论上 `rms_norm * scale` 能融成一个 kernel（`ggml-vulkan.cpp:17129`，值约
+9.6 ms/步——剩下那 45 次 MUL 正好是 adaptive_rms 的 scale）。试了「scale 改成
+1-D `{kHidden}`」和「提前创建全部 scale 节点（避免 view/cont 夹在 rms_norm 和
+mul 之间）」两种办法都没触发。最合理的解释是这套融合是为 llama.cpp 的
+**静态 RMSNorm 权重（图 leaf）**设计的，而我们的 scale 是每步由图内节点
+（modulation bank GEMM）算出来的。
+
+**ADD 没有可做的**：151 calls / 19.6 ms，来源是 44 次残差加 + 各层 bias 加。
+`ggml-vulkan` 的 `MUL_MAT_ADD` 融合只支持 mat-vec（`ggml_nrows(mul) != 1` 直接
+返回 false），我们是 batched matmul，用不上。
+
+---
+
 ## 两条新线索的探索结果
 
 ### 线索 A 续：改用 kissfft（最终方案）
