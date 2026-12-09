@@ -387,6 +387,70 @@ attention FLOPs 从 `2·T²` 降到 `T² + L²`（T=2869, L=2548 时 -10.6%）�
 
 ---
 
+## RoPE：为什么慢，以及能不能救
+
+### 先澄清一个容易误会的点
+
+`adaptive_rms_norm(h) → q_proj → rope` 里 norm 和 rope 之间隔着一个 matmul，
+这**就是标准 attention 的样子**——RoPE 作用在投影后的 q/k 上，任何标准实现都
+如此。ggml-vulkan 里那个 `{RMS_NORM, MUL, ROPE}` 融合是给 **QK-norm 架构**
+（Qwen3 那种投影后对 q/k 再做一次 norm）用的；SoulX-Singer 没有 QK-norm，
+这个融合本来就不适用。
+
+### 真正的瓶颈：workgroup 形状
+
+`rope_head.glsl`:
+
+```glsl
+layout(local_size_x = 1, local_size_y = 256, local_size_z = 1) in;
+```
+
+shader 用 **x = 一行，y = head_dim 的 pair 索引**（`i0 = 2*y`）。而
+`n_dims = head_dim = 64` → 只有 32 个 pair。所以：
+
+- y 维：1 个 workgroup 256 线程，只有 32 个有用 → **87.5% 空转**
+- 每个 workgroup 只搬 1 行 = 256 B（读 + 写 512 B）
+
+调度本身是对的（`ggml-vulkan.cpp:11982-11993` 有特判，`elements =
+{32768, ne00, z}`，没有 launch 浪费），**浪费纯粹来自 workgroup 形状与
+head_dim 不匹配**。改这个要 fork 上游 shader。
+
+实测有效带宽：`44 × 91808` 个 workgroup × 512 B ≈ 2.07 GB/步 ÷ 24.5 ms ≈
+**84 GB/s**（卡有 ~448 GB/s）。
+
+### 能做的小改进：in-place
+
+`ggml_rope_ext_inplace`：写回落在刚读过的同一批 cache line（一行 256 B，
+完全在 cache 里），不用再流出一个独立 buffer。
+
+| | 之前 | in-place |
+|---|---|---|
+| ROPE / 步 | 44 × 557–645 µs = 24.5–28 ms | **44 × ~470 µs = 20.7 ms（-15%）** |
+| 占 step 比例 | 3.3% | **2.8%** |
+
+数值不变（velocity `0.99999584 / 0.99999282`，改前 `0.99999585 / 0.99999282`）。
+q / k 在 rope 之后不再使用，别名安全。
+
+**但这条路的天花板很低**：就算 rope 完全免费也只有 2.8%。
+
+### 更值得做的是缩小融合序列
+
+lane 1 的前缀区间现在在 attention 里已经不算了，但**融合序列仍是 2T**，所以
+那 P 个 token 的 q/k/v 投影、gate/up/down、norm、rope 全在空转。
+把融合长度从 `2T` 改成 `T + L`：
+
+| | 现在 | T+L |
+|---|---|---|
+| 序列长度（T=2869, L=2548）| 2T = 5738 | **5417（-5.6%）** |
+| matmul（416 ms/步）| — | -23 ms |
+| rope（20.7 ms/步）| — | -1.2 ms |
+| 合计 | — | **约 -25 ms/步 ≈ -3.3%** |
+
+顺带还能简化 `pred` 的切片（lane 1 整段就是 target）。这是结构性改动（改 `N`
+的定义、cond 构造、rope_pos、head 切片），需要重跑全部对拍。
+
+---
+
 ## 图优化缺口（用户关注点）
 
 ### 缺口 ①：`cond_mlp` 每步重算
