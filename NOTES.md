@@ -347,6 +347,46 @@ GFLOPS），吃掉了一部分收益。数学结果完全等价：
 
 ---
 
+### 进一步：去掉 mask，并且不再计算 lane 1 的前缀（当前默认）
+
+lane 1（uncond）的序列其实是 `[zeros(前缀) | latent]`，而参考里的 uncond 分支
+**根本没有前缀**——它的前缀 hidden state 算出来只是为了被 mask 掉。所以：
+
+- lane 0：tokens `[0, T)`，全可见 → **不需要 mask**
+- lane 1：tokens `[T+P, 2T)`（只取 target 区间）→ **不需要 mask**
+
+两次 flash-attention 调用都传 `mask == nullptr`，profile 里显示为 `m(0,0,0,0)`。
+mask 张量（无论是 `{2T,2T}` 还是 `{T,T,1,2}`）**完全不存在了**。
+
+lane 1 的前缀区间在 attention 输出里填 0（从 lane 0 的输出 scale(·,0) 派生，
+避免用未初始化内存），然后与 lane 0 的输出、lane 1 的 target 输出拼回
+`{kHidden, 2T}`，只做一次 `o_proj`。
+
+attention FLOPs 从 `2·T²` 降到 `T² + L²`（T=2869, L=2548 时 -10.6%），
+再加上无 mask 的收益。
+
+| | fused | batched + mask | **split + maskless（默认）** |
+|---|---|---|---|
+| FLASH_ATTN / 步 | 513 ms | 346 ms | **302 ms**（lane0 169 + lane1 133）|
+| 整个 step 的 GPU 时间 | 1080 ms | 831 ms | **745 ms** |
+| 32 步 wall（同批次交错，中位数）| 34.0 s | — | **25.5 s（-25%）** |
+
+（`batched + mask` 那一列是在它自己那批里测得 -4.6% vs fused；跨批次绝对值不可比，
+只有同批次交错数据有效。）
+
+**累计**：step GPU 时间 1080 → 745 ms，**-31%**。
+
+数值等价性（与 split 之前的 batched 版逐项对比）：
+- velocity `0.99999585 / 0.99999282`（旧 `0.99999584 / 0.99999266`）
+- 等长用例 `0.99999804 / 0.99999840`（旧 `0.99999804 / 0.99999843`）
+- vocos_spec `0.99997370`、waveform `0.99992521` —— **逐位相同**
+
+剩下的空间已经不多：attention 现在占 745 ms 里的约 40%，而那 302 ms 基本是
+`T² + L²` 的硬成本。若要再降只能改算法（例如减少 Euler 步数、或对 uncond 分支
+用更低精度），不再是 kernel 层面的问题。
+
+---
+
 ## 图优化缺口（用户关注点）
 
 ### 缺口 ①：`cond_mlp` 每步重算
