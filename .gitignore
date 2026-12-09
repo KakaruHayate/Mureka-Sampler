@@ -15,3 +15,6 @@ cpp_block0.bin
 *.log
 *.npy
 *.f32
+
+__pycache__/
+*.pyc
