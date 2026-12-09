@@ -110,9 +110,14 @@ def collect(sd):
     while f"{DIT}layers.{layers}.mlp.gate_proj.weight" in sd:
         p = f"{DIT}layers.{layers}."
         lp = f"dit.layers.{layers}."
-        add(lp + "self_attn.q_proj.weight", sd[p + "self_attn.q_proj.weight"])
-        add(lp + "self_attn.k_proj.weight", sd[p + "self_attn.k_proj.weight"])
-        add(lp + "self_attn.v_proj.weight", sd[p + "self_attn.v_proj.weight"])
+        # q/k/v merged into one {kHidden, 3*kHidden} weight: one matmul per layer
+        # instead of three (the layer input is read once, and two kernel launches
+        # per layer disappear). Row order is q, k, v, which is the order the
+        # runtime slices out of the fused {3*kHidden, n} output.
+        add(lp + "self_attn.qkv_proj.weight",
+            torch.cat([sd[p + "self_attn.q_proj.weight"],
+                       sd[p + "self_attn.k_proj.weight"],
+                       sd[p + "self_attn.v_proj.weight"]], dim=0))
         add(lp + "self_attn.o_proj.weight", sd[p + "self_attn.o_proj.weight"])
         # gate and up are merged into ONE {kHidden, 2*kFfn} weight so the runtime
         # does a single matmul and feeds it straight to ggml_swiglu, which halves

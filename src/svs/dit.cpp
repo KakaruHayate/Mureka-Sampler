@@ -98,13 +98,22 @@ ggml_tensor * self_attn(ggml_context * ctx, ggml_tensor * x, ggml_tensor * kq_ma
     const int64_t n_total = n_tokens;
     const bool single_lane = (n_total == n_prompt + n_target);
 
-    ggml_tensor * q = ggml_mul_mat(ctx, m.w.get(lp + "self_attn.q_proj.weight"), x);
-    ggml_tensor * k = ggml_mul_mat(ctx, m.w.get(lp + "self_attn.k_proj.weight"), x);
-    ggml_tensor * v = ggml_mul_mat(ctx, m.w.get(lp + "self_attn.v_proj.weight"), x);
-
-    q = ggml_reshape_4d(ctx, q, kHeadDim, kHeads, n_total, 1);
-    k = ggml_reshape_4d(ctx, k, kHeadDim, kHeads, n_total, 1);
-    v = ggml_reshape_4d(ctx, v, kHeadDim, kHeads, n_total, 1);
+    // q, k and v come from ONE {kHidden, 3*kHidden} weight: the layer's input is
+    // read once instead of three times and two kernel launches per layer go away.
+    // The three projections are strided views into the fused {3*kHidden, n}
+    // result; everything downstream (rope, the lane slices, flash attention)
+    // already walks nb[1]/nb[2], so it adapts unchanged.
+    ggml_tensor * qkv = ggml_mul_mat(ctx, m.w.get(lp + "self_attn.qkv_proj.weight"), x);
+    const auto qkv_part = [&](int64_t idx) {
+        return ggml_view_4d(ctx, qkv, kHeadDim, kHeads, n_total, 1,
+                            static_cast<size_t>(kHeadDim) * sizeof(float),   // head stride
+                            qkv->nb[1],                                      // token stride
+                            qkv->nb[1] * static_cast<size_t>(n_total),
+                            static_cast<size_t>(idx) * kHidden * sizeof(float));
+    };
+    ggml_tensor * q = qkv_part(0);
+    ggml_tensor * k = qkv_part(1);
+    ggml_tensor * v = qkv_part(2);
 
     // RoPE runs on the fused sequence: the two lanes use different position
     // ramps (the uncond lane's target starts at 0), and rope_ext takes a single

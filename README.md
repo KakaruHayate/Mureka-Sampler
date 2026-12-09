@@ -44,14 +44,18 @@ python tools/export_svs.py --checkpoint <model.pt> --out models/svs-f16.bin --dt
 python tools/export_svs.py --checkpoint <model.pt> --out models/svs-q8.bin  --dtype q8
 ```
 
-导出器已经直接输出合并后的 FFN 权重 `mlp.gate_up_proj.weight`
-（`{1024, 8192}`，由 `gate_proj` + `up_proj` 沿输出维拼接），所以**新导出的
-`.bin` 可以直接用**，FFN 只需一次 matmul + 一个 `ggml_swiglu` kernel。
+导出器直接输出两组合并后的权重，所以**新导出的 `.bin` 可以直接用**：
 
-只有**旧的**（未合并的）`.bin` 需要补一步：
+| 合并 | 形状 | 收益 |
+|---|---|---|
+| `mlp.gate_up_proj.weight` | `{1024, 8192}` | FFN 从 2 matmul + `silu` + `mul` 变成 1 matmul + 1 个 `ggml_swiglu` |
+| `self_attn.qkv_proj.weight` | `{1024, 3072}` | 每层 3 次 matmul → 1 次，层输入只读一遍 |
+
+只有**旧的**（未合并的）`.bin` 需要补一步（可叠加两次）：
 
 ```powershell
-python tools/repack_svsw.py --gate-up models/old.bin models/old.gu.bin
+python tools/repack_svsw.py --gate-up  models/old.bin models/old.gu.bin
+python tools/repack_svsw.py --fuse-qkv models/old.gu.bin models/old.guq.bin
 ```
 
 `tools/repack_svsw.py --list` 可以查看容器内容。默认 `--dtype f16`，这是发布格式，
