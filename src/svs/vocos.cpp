@@ -2,7 +2,6 @@
 #include "vocos.h"
 
 #include "ggml-backend.h"
-#include "kissfft/kiss_fft.h"
 
 #include <chrono>
 #include <cmath>
@@ -55,6 +54,13 @@ struct Vocos::Impl {
     ggml_gallocr_t alloc = nullptr;
     ggml_cgraph * graph = nullptr;
     ggml_tensor * in = nullptr, * out = nullptr;
+    // GPU iSTFT: constant inverse-DFT matrix with the window folded in, plus the
+    // {kNFft, T} windowed frame output of the graph.
+    ggml_context * wctx = nullptr;
+    ggml_backend_buffer_t wbuf = nullptr;
+    ggml_tensor * istft_w = nullptr;
+    ggml_tensor * frames_out = nullptr;
+    std::vector<float> win_host;
     // optional probe tensors for parity checks (block 0 internals)
     ggml_tensor * dbg_embed = nullptr, * dbg_dw = nullptr, * dbg_ln = nullptr;
     bool probe = false;
@@ -64,6 +70,67 @@ struct Vocos::Impl {
     ~Impl() {
         if (alloc) ggml_gallocr_free(alloc);
         if (ctx) ggml_free(ctx);
+        if (wbuf) ggml_backend_buffer_free(wbuf);
+        if (wctx) ggml_free(wctx);
+    }
+
+    // Read the iSTFT window out of the model and build the constant matrix.
+    //   y[i] = sum_b ( Wa[i][b]*re_b + Wb[i][b]*im_b )
+    // with Wa = win[i]*s*cos(2*pi*i*b/n), Wb = -win[i]*s*sin(2*pi*i*b/n), and
+    // s = 1/n for the DC bin (b=0) and the Nyquist bin (b=n/2), 2/n otherwise --
+    // that factor of two is the Hermitian extension (bins 1..n/2-1 each stand
+    // in for a mirrored conjugate pair).
+    void build_istft_weight() {
+        if (istft_w) return;
+        const int64_t n = kNFft, bins = kNFft / 2 + 1;
+        ggml_tensor * wsrc = model.w.get("vocos.head.istft.window");
+        win_host.assign(static_cast<size_t>(n), 0.0f);
+        std::vector<uint8_t> tmp(ggml_nbytes(wsrc));
+        ggml_backend_tensor_get(wsrc, tmp.data(), 0, tmp.size());
+        if (wsrc->type == GGML_TYPE_F16) {
+            const ggml_fp16_t * h = reinterpret_cast<const ggml_fp16_t *>(tmp.data());
+            for (int64_t i = 0; i < n; ++i) win_host[static_cast<size_t>(i)] = ggml_fp16_to_fp32(h[i]);
+        } else {
+            std::memcpy(win_host.data(), tmp.data(), win_host.size() * sizeof(float));
+        }
+
+        ggml_init_params ip{};
+        ip.mem_size   = ggml_tensor_overhead() * 4 + 1024;
+        ip.mem_buffer = nullptr;
+        ip.no_alloc   = true;
+        wctx = ggml_init(ip);
+        if (!wctx) throw std::runtime_error("svs: istft weight ctx alloc failed");
+        istft_w = ggml_new_tensor_2d(wctx, GGML_TYPE_F16, 2 * bins, n);
+        wbuf = ggml_backend_alloc_ctx_tensors(wctx, backend);
+        if (!wbuf) throw std::runtime_error("svs: istft weight buffer alloc failed");
+
+        // The angle only depends on (i*b) mod n, so precompute n cos/sin pairs
+        // instead of calling trig 2*n*bins times (that was 150 ms of the build).
+        std::vector<float> ct(static_cast<size_t>(n)), st(static_cast<size_t>(n));
+        for (int64_t k = 0; k < n; ++k) {
+            const double a = 2.0 * M_PI * static_cast<double>(k) / static_cast<double>(n);
+            ct[static_cast<size_t>(k)] = static_cast<float>(std::cos(a));
+            st[static_cast<size_t>(k)] = static_cast<float>(std::sin(a));
+        }
+        std::vector<ggml_fp16_t> wh(static_cast<size_t>(n) * 2 * bins);
+        for (int64_t i = 0; i < n; ++i) {
+            const double w = static_cast<double>(win_host[static_cast<size_t>(i)]);
+            // k = (i*b) mod n via recurrence: i < n, so one conditional subtract
+            // is enough and it avoids an int64 modulo per element.
+            size_t k = 0;
+            const size_t ki = static_cast<size_t>(i);
+            for (int64_t b = 0; b < bins; ++b) {
+                const double s = (b == 0 || b == bins - 1) ? 1.0 / static_cast<double>(n)
+                                                           : 2.0 / static_cast<double>(n);
+                wh[static_cast<size_t>(i) * 2 * bins + static_cast<size_t>(b)] =
+                    ggml_fp32_to_fp16(static_cast<float>(w * s * static_cast<double>(ct[k])));
+                wh[static_cast<size_t>(i) * 2 * bins + static_cast<size_t>(bins) + static_cast<size_t>(b)] =
+                    ggml_fp32_to_fp16(static_cast<float>(-w * s * static_cast<double>(st[k])));
+                k += ki;
+                if (k >= static_cast<size_t>(n)) k -= static_cast<size_t>(n);
+            }
+        }
+        ggml_backend_tensor_set(istft_w, wh.data(), 0, wh.size() * sizeof(ggml_fp16_t));
     }
 
     void build(int64_t T) {
@@ -110,8 +177,24 @@ struct Vocos::Impl {
         out = ggml_add(ctx, out, model.w.get("vocos.head.out.bias"));        // {1922, T}
         ggml_set_output(out);
 
+        // ---- iSTFT on the GPU: one matmul for the whole inverse DFT ----
+        build_istft_weight();
+        {
+            const int64_t bins = kNFft / 2 + 1;
+            ggml_tensor * logmag = ggml_view_2d(ctx, out, bins, T, out->nb[1], 0);
+            ggml_tensor * phase  = ggml_view_2d(ctx, out, bins, T, out->nb[1],
+                                                static_cast<size_t>(bins) * sizeof(float));
+            ggml_tensor * mag = ggml_exp(ctx, ggml_clamp(ctx, logmag, -100.0f, 100.0f));
+            ggml_tensor * re  = ggml_cont(ctx, ggml_mul(ctx, mag, ggml_cos(ctx, phase)));
+            ggml_tensor * im  = ggml_cont(ctx, ggml_mul(ctx, mag, ggml_sin(ctx, phase)));
+            ggml_tensor * xc  = ggml_concat(ctx, re, im, 0);                  // {2*bins, T}
+            frames_out = ggml_mul_mat(ctx, istft_w, xc);                      // {kNFft, T}
+            ggml_set_output(frames_out);
+        }
+
         graph = ggml_new_graph_custom(ctx, 16384, false);
         ggml_build_forward_expand(graph, out);
+        if (frames_out) ggml_build_forward_expand(graph, frames_out);
         if (probe) {
             for (auto * t : {dbg_embed, dbg_dw, dbg_ln}) if (t) ggml_build_forward_expand(graph, t);
         }
@@ -142,9 +225,13 @@ std::vector<float> Vocos::decode(const std::vector<float> & mel, int64_t frames,
     const auto t2 = std::chrono::steady_clock::now();
 
     const int64_t bins = kNFft / 2 + 1;      // 961
-    std::vector<float> spec(static_cast<size_t>(frames) * 2 * bins);
-    ggml_backend_tensor_get(s.out, spec.data(), 0, spec.size() * sizeof(float));
+    std::vector<float> spec;
+    if (spec_out || probe) {
+        spec.resize(static_cast<size_t>(frames) * 2 * bins);
+        ggml_backend_tensor_get(s.out, spec.data(), 0, spec.size() * sizeof(float));
+    }
     const auto t3 = std::chrono::steady_clock::now();
+
     if (spec_out) *spec_out = spec;
     if (probe) {
         const size_t n = static_cast<size_t>(frames) * kHidden;
@@ -177,44 +264,19 @@ std::vector<float> Vocos::decode(const std::vector<float> & mel, int64_t frames,
     }
     std::vector<float> env(static_cast<size_t>(total), 0.0f);
 
-    // Inverse FFT of n = 1920 = 2^7 * 3 * 5 via kissfft (BSD-3-Clause).
-    // kissfft is mixed-radix, so 1920 needs one radix-3 and one radix-5 stage
-    // instead of the 128-point radix-2 plus a full 15-point direct DFT that the
-    // hand-rolled version used (that unrolled DFT cost ~4x the radix-2 part).
-    // The plan is allocated once and reused for every frame. kissfft's inverse
-    // uses exp(+2*pi*i*k*n/N), matching our previous twiddles, and does not
-    // scale, so the 1/n is applied in the overlap-add below.
-    kiss_fft_cfg fft_inv = kiss_fft_alloc(static_cast<int>(n), /*inverse=*/1, nullptr, nullptr);
-    if (!fft_inv) throw std::runtime_error("svs: kiss_fft_alloc failed");
-    struct KissPlan {
-        kiss_fft_cfg cfg;
-        ~KissPlan() { if (cfg) kiss_fft_free(cfg); }
-    } kiss_plan{fft_inv};
-    std::vector<kiss_fft_cpx> cspec(static_cast<size_t>(n)), ctime(static_cast<size_t>(n));
-    const float inv_n = 1.0f / static_cast<float>(n);
-
+    // The inverse DFT already ran in the graph (one matmul with the window
+    // folded in), so all that is left is the overlap-add. env[] accumulates the
+    // squared window for the final normalisation.
+    std::vector<float> yfr(static_cast<size_t>(n) * static_cast<size_t>(frames));
+    ggml_backend_tensor_get(s.frames_out, yfr.data(), 0, yfr.size() * sizeof(float));
     for (int64_t f = 0; f < frames; ++f) {
-        const float * row = spec.data() + static_cast<size_t>(f) * 2 * bins;
-        for (int64_t b = 0; b < bins; ++b) {
-            const float mag   = std::exp(std::min(row[b], 100.0f));
-            const float phase = row[bins + b];
-            cspec[static_cast<size_t>(b)].r = mag * std::cos(phase);
-            cspec[static_cast<size_t>(b)].i = mag * std::sin(phase);
-        }
-        for (int64_t b = bins; b < n; ++b) {
-            // Hermitian extension
-            const int64_t src = n - b;
-            cspec[static_cast<size_t>(b)].r =  cspec[static_cast<size_t>(src)].r;
-            cspec[static_cast<size_t>(b)].i = -cspec[static_cast<size_t>(src)].i;
-        }
-        kiss_fft(fft_inv, cspec.data(), ctime.data());
-
         const size_t base = static_cast<size_t>(f) * hop;
+        const float * col = yfr.data() + static_cast<size_t>(f) * n;
         for (int64_t i = 0; i < n; ++i) {
             const size_t at = base + static_cast<size_t>(i);
             if (at >= audio.size()) break;
             const float w = win[static_cast<size_t>(i)];
-            audio[at] += ctime[static_cast<size_t>(i)].r * inv_n * w;
+            audio[at] += col[static_cast<size_t>(i)];
             env[at]   += w * w;
         }
     }

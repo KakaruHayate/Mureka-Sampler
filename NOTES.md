@@ -618,6 +618,66 @@ RoPE，那条经验不适用。
 
 ---
 
+## iSTFT 搬到 GPU（用现有算子，不 fork ggml）
+
+上游有一个「给 ggml 加 `GGML_OP_ISTFT`」的 PR
+([llama.cpp#19489](https://github.com/ggml-org/llama.cpp/pull/19489))，**从未合并**。
+技术上的否决理由（ngxson，multimodal 核心维护者）是：
+
+> the proposed op can be implemented with existing GGML ops. I don't see why we
+> need to add a dedicated one.
+
+以及「iSTFT 留在 CPU 是有实际理由的：好调试、正常用量已够快、未来模型逻辑可能有
+差异导致专用算子维护成本高」。另外该 PR vendor 了 PocketFFT，被另一位维护者以
+「External library header is not okay either way」拒绝。
+
+**但「用现有算子实现」这条建议是对的，我们照它做了。**
+
+### 做法：逆 DFT 就是一个矩阵乘
+
+`y[i] = (1/n) Σ_b S[b]·e^{+2πi·i·b/n}`，把 Hermitian 对称和 Hann 窗都折进常量
+矩阵，就变成一次批量 matmul：
+
+```
+y = W · [re; im]      W: {2*961, 1920}，X: {2*961, T}
+```
+
+其中 `Wa[i][b] = win[i]·s·cos(2πib/n)`、`Wb[i][b] = -win[i]·s·sin(2πib/n)`，
+`s = 1/n` 用于 DC 和 Nyquist bin，其余 bin 用 `2/n`（那个 2 就是 Hermitian 镜像
+对）。18.8 GFLOP，一次 matmul。前端 `exp/cos/sin` 也用 `ggml_exp/ggml_cos/ggml_sin`
+放进图里跑。
+
+host 侧只剩 overlap-add（实测 0.1 ms）和最后的窗平方归一化。
+
+| 阶段 | kissfft（host）| **GPU matmul** |
+|---|---|---|
+| iSTFT 总计 | 243.5 ms | **37.0 ms（-85%）** |
+| — 前端 | 94.0 ms | 进图，随 compute |
+| — 变换 | 122.4 ms | 一次 matmul |
+| — OLA | 0.1 ms | 0.1 ms |
+| Vocos（2 步单次运行）| 795.0 ms | **654.8 ms（-18%）** |
+| Vocos（32 步运行）| — | **460.4 ms** |
+| vocos_spec | 0.99997370 | 0.99997370（不变）|
+| waveform | 0.99992521 | **0.99992430** |
+
+waveform 有 -9e-7 的微小变化，来自权重矩阵用 F16（值域 [-1,1]，相对误差 ~5e-4）。
+改成 F32 只需一行，代价是 matmul 慢一些。
+
+### 常量矩阵的构造也要注意
+
+第一版直接对 1920×961 个元素调 double 精度 `cos/sin`，`build` 花了 **154.8 ms**
+（一次性，但单次 CLI 运行会吃掉大半收益）。两个优化：
+
+1. 角度只依赖 `(i*b) mod n` → 预计算 1920 个 cos/sin 对（154.8 → 71.1 ms）
+2. 内层用增量递推算 `k = (i*b) mod n` 代替 int64 取模（71.1 → 60.4 ms）
+
+### 顺带清理
+
+kissfft 已不再使用，`third_party/kissfft/`、CMake 里的 C 语言与源文件条目、
+`THIRD_PARTY_NOTICES.md` 中的相应条目都已移除。
+
+---
+
 ## FFN 与 elementwise 优化（已完成）
 
 DiT 的 FFN 是标准 **SwiGLU**：`down(silu(gate(x)) * up(x))`。原来写成
