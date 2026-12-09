@@ -1,9 +1,13 @@
 // SoulX-Singer SVS runtime -- model loader for the SVSW container.
 #include "model.h"
 
+#include "gguf.h"
+
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace svs {
 
@@ -26,8 +30,8 @@ Model::~Model() {
     if (ctx) ggml_free(ctx);
 }
 
-std::shared_ptr<Model> load_model(const std::string & path, ggml_backend_t backend) {
-    std::printf("[svs] load_model: opening %s\n", path.c_str());
+std::shared_ptr<Model> load_model_svsw(const std::string & path, ggml_backend_t backend) {
+    std::printf("[svs] load_model: opening %s (SVSW)\n", path.c_str());
     std::fflush(stdout);
     FILE * f = std::fopen(path.c_str(), "rb");
     if (!f) throw std::runtime_error("svs: cannot open " + path);
@@ -217,6 +221,88 @@ void free_modulation_bank(Model & model) {
     model.bank_ctx = nullptr;
     model.mod_bank_w = nullptr;
     model.mod_bank_b = nullptr;
+}
+
+
+std::shared_ptr<Model> load_model_gguf(const std::string & path, ggml_backend_t backend) {
+    std::printf("[svs] load_model: opening %s (GGUF)\n", path.c_str());
+    std::fflush(stdout);
+
+    ggml_context * ctx = nullptr;
+    gguf_init_params gp{};
+    gp.no_alloc = true;   // only metadata + tensor shapes; we upload the payload
+    gp.ctx      = &ctx;
+    gguf_context * g = gguf_init_from_file(path.c_str(), gp);
+    if (!g) throw std::runtime_error("svs: gguf_init_from_file failed for " + path);
+    if (!ctx) { gguf_free(g); throw std::runtime_error("svs: gguf produced no context"); }
+
+    const int64_t nt        = gguf_get_n_tensors(g);
+    const size_t  data_base = gguf_get_data_offset(g);
+
+    // Snapshot what we need: gguf_free invalidates the gguf-owned strings.
+    std::vector<std::string> names(static_cast<size_t>(nt));
+    std::vector<size_t> offs(static_cast<size_t>(nt)), nbytes(static_cast<size_t>(nt));
+
+    auto model = std::make_shared<Model>();
+    model->ctx = ctx;
+    for (int64_t i = 0; i < nt; ++i) {
+        names[static_cast<size_t>(i)] = gguf_get_tensor_name(g, i);
+        offs[static_cast<size_t>(i)]  = static_cast<size_t>(gguf_get_tensor_offset(g, i));
+        ggml_tensor * t = ggml_get_tensor(ctx, names[static_cast<size_t>(i)].c_str());
+        if (!t) {
+            gguf_free(g);
+            throw std::runtime_error("svs: gguf tensor missing: " + names[static_cast<size_t>(i)]);
+        }
+        nbytes[static_cast<size_t>(i)] = ggml_nbytes(t);
+        model->w.add(names[static_cast<size_t>(i)], t);
+    }
+    gguf_free(g);
+    std::printf("[svs] load_model: gguf with %lld tensors, data at %zu\n",
+                (long long) nt, data_base);
+    std::fflush(stdout);
+
+    model->buf = ggml_backend_alloc_ctx_tensors(model->ctx, backend);
+    if (!model->buf) throw std::runtime_error("svs: weight buffer alloc failed");
+
+    FILE * f = std::fopen(path.c_str(), "rb");
+    if (!f) throw std::runtime_error("svs: cannot open " + path);
+    std::vector<uint8_t> tmp;
+    for (int64_t i = 0; i < nt; ++i) {
+        const size_t idx = static_cast<size_t>(i);
+        if (_fseeki64(f, static_cast<int64_t>(data_base + offs[idx]), SEEK_SET) != 0) {
+            std::fclose(f);
+            throw std::runtime_error("svs: seek failed for " + names[idx]);
+        }
+        tmp.resize(nbytes[idx]);
+        if (std::fread(tmp.data(), 1, nbytes[idx], f) != nbytes[idx]) {
+            std::fclose(f);
+            throw std::runtime_error("svs: short read for " + names[idx]);
+        }
+        ggml_backend_tensor_set(model->w.get(names[idx]), tmp.data(), 0, nbytes[idx]);
+    }
+    std::fclose(f);
+    std::printf("[svs] load_model: uploaded %lld tensors\n", (long long) nt);
+    std::fflush(stdout);
+
+    model->mel_basis = model->w.get("mel.mel_basis");
+    model->hann      = model->w.get("mel.hann_window");
+    model->note_text  = model->w.get("score.note_text_encoder.weight");
+    model->note_pitch = model->w.get("score.note_pitch_encoder.weight");
+    model->note_type  = model->w.get("score.note_type_encoder.weight");
+    model->f0_emb     = model->w.get("score.f0_encoder.weight");
+    return model;
+}
+
+// Dispatch on the file magic: GGUF is the shipping format, SVSW is still read
+// so already-exported .bin files keep working.
+std::shared_ptr<Model> load_model(const std::string & path, ggml_backend_t backend) {
+    FILE * f = std::fopen(path.c_str(), "rb");
+    if (!f) throw std::runtime_error("svs: cannot open " + path);
+    char magic[4] = {0, 0, 0, 0};
+    const size_t got = std::fread(magic, 1, 4, f);
+    std::fclose(f);
+    if (got == 4 && std::memcmp(magic, "GGUF", 4) == 0) return load_model_gguf(path, backend);
+    return load_model_svsw(path, backend);
 }
 
 } // namespace svs

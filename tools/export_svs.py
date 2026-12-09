@@ -37,6 +37,12 @@ import torch
 
 F32, F16, Q8 = 0, 1, 2
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from gguf_writer import (  # noqa: E402
+    write_gguf, GGML_F32, GGML_F16, GGML_Q8_0,
+    T_STRING, T_INT32, T_FLOAT32, T_BOOL, T_UINT32,
+)
+
 DIT = "cfm_decoder.model.diff_estimator."
 VOC = "vocoder.model."
 CONV = "cfm_decoder.model."
@@ -267,6 +273,31 @@ def main():
         blobs.append(pad8(data))
         offset += len(pad8(data))
         total += nbytes
+
+    if args.out.lower().endswith(".gguf"):
+        gguf_t = {F32: GGML_F32, F16: GGML_F16, Q8: GGML_Q8_0}
+        kvs = [
+            ("general.architecture", T_STRING, "svs"),
+            ("general.name", T_STRING, "soulx-singer-svs"),
+            ("general.file_type", T_UINT32, 1 if args.dtype == "f16" else 0),
+            ("general.alignment", T_UINT32, 32),
+        ]
+        for k, v in config.items():
+            if isinstance(v, bool):
+                kvs.append(("svs." + k, T_BOOL, v))
+            elif isinstance(v, int):
+                kvs.append(("svs." + k, T_INT32, v))
+            elif isinstance(v, float):
+                kvs.append(("svs." + k, T_FLOAT32, v))
+            else:
+                kvs.append(("svs." + k, T_STRING, str(v)))
+        tensors = [(e["name"], gguf_t[e["dtype"]], list(e["dims"]), b[:e["nbytes"]])
+                   for e, b in zip(entries, blobs)]
+        hb, db = write_gguf(args.out, kvs, tensors)
+        print(f"[export] {args.out}")
+        print(f"[export] gguf header={hb} data={db} total={hb + db} tensors={len(tensors)}")
+        print(f"[export] payload={total / 1e6:.1f} MB, dtype={args.dtype}")
+        return
 
     header = bytearray()
     header += b"SVSW"

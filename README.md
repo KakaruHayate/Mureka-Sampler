@@ -41,7 +41,7 @@ waveform cosine 从 0.99993 降到 0.99945 —— 是**可测的**下降，适�
 
 ```powershell
 python tools/export_svs.py --checkpoint <model.pt> --out models/svs-f16.bin --dtype f16
-python tools/export_svs.py --checkpoint <model.pt> --out models/svs-q8.bin  --dtype q8
+python tools/export_svs.py --checkpoint <model.pt> --out models/svs-f16.gguf --dtype f16
 ```
 
 导出器直接输出两组合并后的权重，所以**新导出的 `.bin` 可以直接用**：
