@@ -137,6 +137,65 @@ auto z = ggml_scale(ctx, ggml_reshape_2d(ctx, bias_tensor, kHidden, 1), 0.0f);
 
 ---
 
+## 精度与量化（M2）
+
+### 实测（RTX 2070，32 步，T=2869 / L=2548）
+
+denoise 为同批次交错测量 3 次的中位数（单次跨批次测量方差可达 ±20%，
+只有交错测量可比）。
+
+| 格式 | 文件 | 加载 | denoise(32) | 峰值显存 | vel_cond | vel_uncond | vocos_spec | waveform |
+|---|---|---|---|---|---|---|---|---|
+| `f32` | 2818 MB | 3817 ms | 32.8 s | 5337 MiB | 0.99999572 | 0.99999279 | 0.99997193 | 0.99992666 |
+| **`f16`** | **1410 MB** | **2495 ms** | **29.5 s** | **3953 MiB** | 0.99999583 | 0.99999276 | 0.99997370 | 0.99992521 |
+| `q8` | 801 MB | 1638 ms | 28.6 s | 3425 MiB | 0.99998958 | 0.99998158 | 0.99986810 | 0.99945252 |
+
+**F16 是默认**：体积/显存减半、加载快 35%、denoise 快 10%，而对拍指标与 F32
+完全一致（差异都在噪声内）。这条结论很干净——F16 是纯收益。
+
+**Q8_0 是可选**：显存再省 528 MiB、加载再快 34%、速度再快 3%，但 waveform
+cosine 从 0.99993 掉到 0.99945。这是**可测**的下降（不是噪声），适合小显存，
+默认不启用。
+
+### Q8_0 实现要点
+
+- 块布局 `block_q8_0 = { fp16 d; int8 qs[32] }` = 34 字节 / 32 值，
+  块沿 **ne0**（torch 最后一维）排列。
+- 必须复刻 `quantize_row_q8_0_ref` 的舍入语义：
+  ```
+  d  = amax / 127;  id = 1/d (d==0 时取 0)
+  qs = roundf(x * id)        # roundf = 半值远离零，不是 np.rint 的半值取偶
+  ```
+  用 `np.rint` 会在恰好 .5 的元素上与 ggml 不一致。实现里用
+  `trunc(x + copysign(0.5, x))`。
+- 注意 `id` 由 **float 的 d** 算出，而存盘的是 `fp16(d)` —— 两者不同，
+  不要用 fp16 的 d 去反算 id。
+- 只量化 matmul 权重（白名单见 `export_svs.py: Q8_PATTERNS`）：
+  DiT 的 q/k/v/o + gate/up/down、各 mlp、`cond_emb`、Vocos 的
+  `pwconv1/pwconv2`/`head.out`。norm / bias / 卷积核（ne0=7，无法按 32 分块）/
+  走 `get_rows` 的 embedding 表 / istft window 一律保持 F16 或 F32。
+
+### 顺带修掉的 bug
+
+`build_modulation_bank` 原来按 `kHidden * sizeof(float)` 从逐层 norm 权重读
+1024 个 float。权重变 F16 后张量只有一半字节，直接触发
+`tensor read out of bounds` 断言。改成按实际类型读取并转换（`read_as_f32`），
+同时让 modulation bank 跟随源权重类型（F16 模型下 184 MB → 92 MB）。
+
+另外在 `load_model` 里加了一条 `e.nbytes != ggml_nbytes(t)` 的显式校验——
+量化格式最容易错的就是行宽（`ggml_row_size`），提前报错比在
+`ggml_backend_tensor_set` 里撞断言好定位。
+
+### 还没做的
+
+- **F16 激活计算**：目前激活仍是 F32（只有权重是低精度）。Vulkan 有 F16
+  matmul 着色器，把中间激活也降到 F16 可以再省一半带宽，但数值风险更高，
+  需要单独一轮验证。
+- 混合精度策略目前是「按张量名白名单」，不是按敏感度分析。若要再压，应该
+  逐层量化误差归因，看哪几层可以进一步降到 Q6/Q4。
+
+---
+
 ## 图优化缺口（用户关注点）
 
 ### 缺口 ①：`cond_mlp` 每步重算

@@ -28,13 +28,14 @@ Usage:
 """
 import argparse
 import json
+import re
 import struct
 import sys
 
 import numpy as np
 import torch
 
-F32, F16 = 0, 1
+F32, F16, Q8 = 0, 1, 2
 
 DIT = "cfm_decoder.model.diff_estimator."
 VOC = "vocoder.model."
@@ -153,11 +154,58 @@ def pad8(b):
     return b + b"\x00" * ((8 - len(b) % 8) % 8)
 
 
+def quantize_q8_0(a):
+    """Quantize a float32 array to ggml Q8_0 blocks.
+
+    ggml layout: block_q8_0 = { fp16 d; int8 qs[32] }  -> 34 bytes per 32 values.
+    Reference (ggml-quants.c quantize_row_q8_0_ref):
+        d  = amax / 127
+        id = 1/d  (0 when d == 0)
+        qs = roundf(x * id)      # roundf = half away from zero, not half-to-even
+    Blocks run along ne0, i.e. the LAST torch dimension, which is contiguous in
+    both layouts, so a flat reshape is correct.
+    """
+    flat = a.reshape(-1, 32)
+    amax = np.abs(flat).max(axis=1)
+    d = amax / 127.0
+    id_ = np.where(d != 0, 1.0 / np.where(d != 0, d, 1.0), 0.0)
+    scaled = flat * id_[:, None]
+    # roundf semantics: half away from zero
+    q = np.trunc(scaled + np.copysign(0.5, scaled)).clip(-128, 127).astype(np.int8)
+    dh = d.astype(np.float16)
+    out = np.empty((flat.shape[0], 34), dtype=np.uint8)
+    out[:, 0:2] = dh.view(np.uint8).reshape(-1, 2)
+    out[:, 2:34] = q.view(np.uint8)
+    return out.tobytes()
+
+
+# Weights worth quantizing: 2-D matmul operands whose ne0 (last torch dim) is a
+# multiple of 32. Everything else (norms, biases, conv kernels, embedding
+# tables used by get_rows, the istft window) stays F16/F32.
+Q8_PATTERNS = [
+    r"^dit\.layers\.\d+\.self_attn\.[qkvo]_proj\.weight$",
+    r"^dit\.layers\.\d+\.mlp\.(gate|up|down)_proj\.weight$",
+    r"^dit\.(mel_mlp|mel_out_mlp|cond_mlp|diff_step_mlp)\.(0|2)\.weight$",
+    r"^cond\.cond_emb\.weight$",
+    r"^vocos\.backbone\.convnext\.\d+\.pwconv[12]\.weight$",
+    r"^vocos\.head\.out\.weight$",
+]
+
+
+def q8_eligible(name, a):
+    if a.ndim != 2:
+        return False
+    if a.shape[-1] % 32 != 0:
+        return False
+    return any(re.match(p, name) for p in Q8_PATTERNS)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--checkpoint", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--dtype", default="f32", choices=["f32", "f16"])
+    ap.add_argument("--dtype", default="f32", choices=["f32", "f16", "q8"],
+                    help="q8 = Q8_0 for the big matmul weights, f16 for the rest")
     args = ap.parse_args()
 
     sd = torch.load(args.checkpoint, map_location="cpu", weights_only=False)["state_dict"]
@@ -186,12 +234,18 @@ def main():
     for name, t in items:
         a = t.detach().cpu().float().contiguous().numpy()
         dtype = F32
-        if args.dtype == "f16":
+        quantized = False
+        if args.dtype == "q8" and q8_eligible(name, a):
+            data = quantize_q8_0(a)
+            dtype = Q8
+            quantized = True
+        elif args.dtype in ("f16", "q8"):
             # keep 1-D / tiny tensors in f32: norms, biases, mel basis, window
             if a.ndim >= 2 and a.size >= 4096:
                 a = a.astype(np.float16)
                 dtype = F16
-        data = a.tobytes()
+        if not quantized:
+            data = a.tobytes()
         nbytes = len(data)
         entries.append({
             "name": name,
@@ -235,3 +289,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
