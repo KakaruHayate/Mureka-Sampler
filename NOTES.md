@@ -618,6 +618,65 @@ RoPE，那条经验不适用。
 
 ---
 
+## GGUF 导出（通用格式）
+
+改成导出 GGUF，因为 ggml 自带完整的 gguf 读写 API（`third_party/ggml/include/gguf.h`，
+已编进 `ggml-base.lib`，`gguf_init_from_file` / `gguf_write_to_file` 都在），
+不用自己实现格式。
+
+- **写入**：`tools/gguf_writer.py`，无外部依赖的 GGUF v3 最小实现（F16/F32/Q8_0）。
+  `tools/export_svs.py` 按输出扩展名分派——`.gguf` 走 GGUF，否则仍写 SVSW。
+  `tools/svsw_to_gguf.py` 可以把已有的 `.bin` 转成 `.gguf`。
+- **读取**：`model.cpp` 按 magic 分派，GGUF 走 `gguf_init_from_file(no_alloc=true)`，
+  然后**逐个张量 fseek+读+上传**，不再把整个 1.4 GB 文件读进内存（顺带降了峰值 RSS）。
+  SVSW 路径保留，旧文件仍可读。
+
+**端到端验证**：`svs-f16.guq.bin`（1.41 GB / 521 张量）→ `.gguf` → 运行期加载并运行，
+velocity `0.99999582 / 0.99999282`、全流程 `vocos_spec 0.99997370` /
+`waveform 0.99992430`，与 SVSW 完全一致。因为是由 **ggml 自己的 reader** 解析的，
+格式合规性也一并验证了。
+
+导出的 KV：`general.architecture=svs`、`general.file_type=1`（F16）、
+`general.alignment=32`，以及 `svs.*` 前缀的 config。张量名与形状沿用 GGUF 的
+ggml ne 顺序；`gate_up_proj` / `qkv_proj` 的合并在导出时就完成。
+
+## 计算图审计（当前还剩什么）
+
+2 步 profile（含一次性开销：cond_mlp ~21 ms、score 阶段 ~27 ms）：
+
+| op | ms | 占比 | 说明 |
+|---|---|---|---|
+| MUL_MAT | 902 | 72.4% | down_proj 110（9523 GFLOPS）、o_proj 30、qkv/gate_up、head 8.3（684 GFLOPS）|
+| FLASH_ATTN | 150 | 12.0% | F16 k/v 之后 |
+| ROPE | 53 | 4.3% | 单行 workgroup 形状问题 |
+| GLU | 41 | 3.3% | |
+| MUL | 25 | 2.0% | adaptive_rms 的 scale |
+| ADD | 22 | 1.8% | 44 次残差加 + 各层 bias |
+| CPY | 14.6 | 1.2% | F16 k/v 的 cast，45 次/步 |
+| RMS_NORM | 13.9 | 1.1% | |
+| CONCAT | 11 | 0.9% | 22 次/步（attn 重组）|
+
+**结论：图已经基本到顶**，没有可再去掉的冗余节点。每层仍是「2 次 norm + qkv 1
+matmul + attn + o_proj + gate_up 1 matmul + GLU + down 1 matmul + 2 次残差加」，
+matmul 数量已是最少（qkv、gate_up 各自合并）。
+
+剩余的每一块都有明确的、暂不可行的理由：
+
+- **ROPE 4.3%**：`rope_head.glsl` 是 `local_size_x=1, local_size_y=256`，用 x 表示
+  「一行」、y 表示 pair 索引；`n_dims=64` 只有 32 个 pair → 256 线程里 224 个空转，
+  且每个 workgroup 只搬 256 B。改这个要 fork 上游 shader。已用 inplace 把写回压在
+  刚读过的 cache line 上（省了 15%）。
+- **MUL 2.0%**：`adaptive_rms` 的 `rms_norm * scale`，`RMS_NORM_MUL` 融合被
+  `ggml_can_fuse_subgraph` 的 view_src 规则拒绝（scale 是每步图内张量的切片），
+  改成独立张量也不触发。
+- **ADD 1.8%**：`MUL_MAT_ADD` 融合只支持 mat-vec（`ggml_nrows(mul) != 1` 直接返回
+  false），我们是 batched matmul。
+- **CPY 1.2%**：F16 k/v 的 cast 是必须的，而且它换来 240 ms（30 倍回报）。
+- **MUL_MAT 效率**：down 9523 GFLOPS、o_proj 8237、head 684（m=128 太小）。这是
+  kernel tile 层面的事，不是图的事。
+
+---
+
 ## FLASH_ATTN 用 F16 的 k/v（本次最大单项收益）
 
 之前 FA 一直是**全 F32**，而它是 DiT 里第二大的一块（302 ms/步，占 41%）。查
