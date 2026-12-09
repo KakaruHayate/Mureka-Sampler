@@ -618,6 +618,60 @@ RoPE，那条经验不适用。
 
 ---
 
+## ggml 补丁：rope kernel 的 workgroup 占用率
+
+`patches/0001-rope-workgroup-occupancy.patch`（对 pristine submodule，6 个文件）。
+
+### 问题
+
+`rope_head.glsl` 声明 `layout(local_size_x = 1, local_size_y = 256)`，而 shader
+用 **x 表示「一行」、y 表示 head_dim 的 pair 索引**（`i0 = 2*y`）。我们
+`n_dims = head_dim = 64`，只有 32 个 pair → **256 个 y 线程里 224 个空转**，
+而且每个 workgroup 只搬一行（256 B）。实测每次 605 µs，有效带宽 ~84 GB/s
+（卡有 448 GB/s），占 DiT 步时的 4.3%。
+
+### 改动
+
+**把 x/y 角色互换**：x = pair 索引、y = row，`local_size = (32, 8)`。
+
+- 一个 warp（32 个连续 x）正好覆盖完整一行 = 64 float = 256 B 连续内存
+  → 合并访存完美（这也是为什么不能简单地让 x 继续当 row：那样相邻线程会跨行，
+  stride 256 B，访存会散掉）
+- 8 个 warp 处理 8 个不同行，全部有活干
+- dispatch 从 `elements = { nrows, ne00, z }` 改成 `{ ne00/2, nrows, z }`
+  （用 `ne00/2` 而不是 `n_dims/2`：`ne00` 在这里总是可用——融合路径下 `dst` 可能
+  已被替换成 set_rows 节点——而且当代数上界是安全的，shader 里有 `i0 >= p.n_dims`
+  的保护）
+- 6 个 rope pipeline 的 `wg_denoms` 从 `{1, 512, 1}` 改成 `{32, 8, 1}`
+
+同时也改了 `rope_multi.comp` / `rope_vision.comp`（它们共用 `rope_head.glsl`）。
+
+### 结果
+
+| | 之前 | 之后 |
+|---|---|---|
+| ROPE 每次 | 605 µs | **128 µs（4.7×）** |
+| ROPE / 步 | 26.7 ms | **~5.6 ms** |
+| 占步时 | 4.3% | **~0.9%** |
+
+数值**逐位不变**（rope 是 F32 进 F32 出，只是线程映射变了）：
+velocity `0.99999582 / 0.99999282`、全流程 `vocos_spec 0.99997370` /
+`waveform 0.99992430`、等长 `0.99999826 / 0.99999863`。
+
+### 工程上怎么落地
+
+submodule 保持 pristine，改动只存在于 `patches/`：
+
+- `python tools/apply_ggml_patches.py` 应用（幂等，`--check` 只查状态，
+  会用 `git apply --reverse --check` 判断是否已打过）
+- `CMakeLists.txt` 在 configure 阶段读 `rope_head.glsl`，若发现没有
+  `local_size_x = 32` 就发 WARNING（不 fail——这是纯性能修复，未打补丁仍能正确
+  构建，只是 rope 慢 4.7×）
+- 生成 patch 时**不能用 PowerShell 的 `>` 重定向**：它会写成 UTF-16LE，`git apply`
+  报 “No valid patches in input”。用 `git diff --output=<file>` 才对。
+
+---
+
 ## GGUF 导出（通用格式）
 
 改成导出 GGUF，因为 ggml 自带完整的 gguf 读写 API（`third_party/ggml/include/gguf.h`，
