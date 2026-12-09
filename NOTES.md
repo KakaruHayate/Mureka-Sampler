@@ -618,6 +618,43 @@ RoPE，那条经验不适用。
 
 ---
 
+## FLASH_ATTN 用 F16 的 k/v（本次最大单项收益）
+
+之前 FA 一直是**全 F32**，而它是 DiT 里第二大的一块（302 ms/步，占 41%）。查
+`ggml-vulkan` 的 FA 分发时发现：pipeline state 里带着 `k->type, v->type`，也就是说
+**k/v 的 dtype 会选不同的 kernel**；pipeline map 叫 `pipeline_flash_attn_f32_f16`
+（f32 的 q/dst + f16 的 k/v）。
+
+所以把 k/v 转成 F16 就会切到 tensor core 路径：
+
+```cpp
+if (f16_attn) {                       // 默认开启
+    k = ggml_cast(ctx, k, GGML_TYPE_F16);
+    v = ggml_cast(ctx, v, GGML_TYPE_F16);
+}   // q 必须保持 F32
+```
+
+**q 绝对不能转 F16**：试过 q/k/v 全转，FA 快 3.8× 但结果完全错（vel cosine 0.019）。
+pipeline 名里的 `f32` 指的就是 q/dst，给它 F16 的 q 会静默算错。
+
+| | F32 k/v | **F16 k/v** |
+|---|---|---|
+| FLASH_ATTN / 步 | 302 ms | **62 ms（4.9×）** |
+| FA 吞吐 | 4420 GFLOPS | **19370 GFLOPS** |
+| FA 占步时 | 41% | **10.7%** |
+| 32 步 denoise（缓存）| 13348–14621 ms | **7941–9082 ms（-38%）** |
+
+数值上**逐位一致**：`vel_cond 0.99999582 / vel_uncond 0.99999282`，全流程
+`vocos_spec 0.99997370 / waveform 0.99992430`，等长用例 `0.99999826 / 0.99999863`，
+缓存质量 `cosine 0.999007`。既然没有任何精度代价，就设为默认，用
+`--no-f16-attn` 退回 F32。
+
+原因推测：F32 k/v 走的是非 tensor core 的 FP32 路径（4420 GFLOPS ≈ 该卡 FP32 峰值
+7.5 TFLOPS 的 59%），而 F16 走 tensor core（19370 GFLOPS）。之所以数值一致，很可能是
+两条路径内部的累加等价（f32acc），只是数据通路不同。
+
+---
+
 ## 融合序列 2T → T+L（"CONT/CONCAT" 那条的根治）
 
 lane 1（uncond）原本带一个 P 长的零前缀，**唯一用途是被 mask 掉**——attention 早就

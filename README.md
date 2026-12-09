@@ -70,9 +70,12 @@ kernel（否则是两次 matmul + `silu` + `mul` 三个 kernel）。张量数 58
 
 | 配置 | 耗时 |
 |---|---|
-| DiT denoise（基线，32 步，F16） | ~23 s |
-| DiT denoise + DBCache（默认阈值 0.15） | ~13–16 s（56% 命中，mel cosine 0.9990）|
-| Vocos | ~2.3 s |
+| DiT denoise（基线，32 步，F16） | ~15 s |
+| DiT denoise + DBCache（默认阈值 0.15） | **~8–9 s**（56% 命中，mel cosine 0.9990）|
+| Vocos | ~0.5 s |
+
+attention 的 k/v 已改为 F16（后端有 f32-q / f16-kv 的 tensor core 路径），
+FA 吞吐 4420 → 19370 GFLOPS，单步从 302 ms 降到 62 ms；用 `--no-f16-attn` 可退回 F32。
 
 attention 经过两轮优化（CFG 两条 lane 从融合 2T 序列改为两次无 mask 的分段调用），
 单步 GPU 时间从 1080 ms 降到 745 ms（-31%）。iSTFT 已搬到 GPU（一次 matmul，窗口与
@@ -120,6 +123,7 @@ DBCache 默认关闭：
 --cache-threshold 0.06  velocity 相对 L1 变化阈值
 --cache-max-cont 3      连续命中上限
 --explicit-attn         用显式 attention（参考实现，占 2.1 GB）
+--no-f16-attn           attention 的 k/v 用 F32（默认用 F16，约慢 2.5×）
 --fused-attn            融合 2T 序列的 flash attention（A/B 对照，慢 25%）
 --cache-downsample N    命中度量按每 N 帧求值（默认 4）
 --cache-max-accum X     漂移累计超过 X 强制全算（默认 0=关，max-cont 的替代保险）

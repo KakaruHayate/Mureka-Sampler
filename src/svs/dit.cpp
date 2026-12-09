@@ -92,7 +92,7 @@ ggml_tensor * swiglu_ffn(ggml_context * ctx, ggml_tensor * x, const Model & m, c
 ggml_tensor * self_attn(ggml_context * ctx, ggml_tensor * x, ggml_tensor * kq_mask,
                         ggml_tensor * rope_pos, const Model & m, const std::string & lp,
                         int64_t n_tokens, int64_t n_prompt, int64_t n_target,
-                        bool explicit_attn, bool fused_attn) {
+                        bool explicit_attn, bool fused_attn, bool f16_attn) {
     // In Pos mode the caller passes the single-lane length, so n_tokens is
     // already the fused length; the 2-lane case passes 2*(prompt+target).
     const int64_t n_total = n_tokens;
@@ -119,6 +119,15 @@ ggml_tensor * self_attn(ggml_context * ctx, ggml_tensor * x, ggml_tensor * kq_ma
                               kRopeTheta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
     k = ggml_rope_ext_inplace(ctx, k, rope_pos, nullptr, kHeadDim, GGML_ROPE_TYPE_NEOX, 0,
                               kRopeTheta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+
+    // F16 keys/values select the tensor-core FA pipeline; q stays F32. The cast
+    // runs once per layer on the fused sequence rather than once per lane.
+    // q MUST stay F32: the backend pipeline is flash_attn_f32_f16 (f32 q/dst,
+    // f16 k/v), and handing it an F16 q silently produces garbage.
+    if (f16_attn) {
+        k = ggml_cast(ctx, k, GGML_TYPE_F16);
+        v = ggml_cast(ctx, v, GGML_TYPE_F16);
+    }
 
     if (explicit_attn) {
         ggml_tensor * kp = ggml_cont(ctx, ggml_permute(ctx, k, 0, 2, 1, 3));   // {hd, N, heads}
@@ -491,7 +500,7 @@ GraphHandles Dit::Impl::build_graph(GraphMode mode, int64_t fn_blocks) {
         const std::string lp = "dit.layers." + std::to_string(li) + ".";
         ggml_tensor * n  = adaptive_rms(ctx, h, scale_at(2 * li));
         h = ggml_add(ctx, h, self_attn(ctx, n, kq_mask, rope_pos, model, lp, NF, P, L,
-                                  opt.explicit_attn, opt.fused_attn));
+                                  opt.explicit_attn, opt.fused_attn, opt.f16_attn));
         ggml_tensor * n2 = adaptive_rms(ctx, h, scale_at(2 * li + 1));
         h = ggml_add(ctx, h, swiglu_ffn(ctx, n2, model, lp));
         if (dbg_probe && li == 0) { g.dbg_l0 = ggml_cont(ctx, h); ggml_set_output(g.dbg_l0); }
