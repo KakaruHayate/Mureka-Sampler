@@ -1,0 +1,17 @@
+# Build output
+/build/
+/out.wav
+cpp_block0.bin
+
+# Model weights: 2.7 GB checkpoint, not distributable.
+# Regenerate with tools/export_svs.py (see README).
+/models/
+
+# Upstream repos cloned only for research (audio.cpp, cache-dit, ...).
+/_research/
+
+# Local runtime artifacts
+*.wav
+*.log
+*.npy
+*.f32

@@ -1,0 +1,76 @@
+﻿// SoulX-Singer SVS runtime -- DiT (22-layer DiffLlama) + flow-matching sampler.
+//
+// Graph-optimisation contract:
+//   * cond_mlp (1024->4096->1024 over T frames) is step-invariant: it is
+//     computed ONCE in prepare() and kept as a persistent tensor. It must NOT
+//     appear in the per-step graph.
+//   * The timestep embedding and the per-layer AdaRMSNorm scales DO change per
+//     step (they depend on t), so they are computed in the step graph, but as
+//     a single modulation bank: one GEMM for all 22 layers instead of 44.
+//   * Bn = 0 for DBCache, so the cached path is Fn + residual reuse + head.
+#pragma once
+
+#include "conditioning.h"
+#include "model.h"
+
+namespace svs {
+
+struct DitOptions {
+    int64_t steps = 32;
+    float   guidance = 3.0f;
+    float   rescale = 0.75f;
+    // DBCache (FnB0 + TaylorSeer order 1)
+    bool    cache = false;
+    int64_t fn_blocks = 2;
+    int64_t warmup_steps = 4;
+    // Relative L1 velocity change below which the Mn block is skipped.
+    // 0.06 = 31% of steps cached, 1.35x, output at the run-to-run noise floor.
+    // 0.15-0.20 reaches ~2.2x but is audibly different.
+    float   residual_threshold = 0.06f;
+    int64_t max_continuous_cached = 3;
+    int     taylor_order = 1;
+    // Debug: if non-null, write the latent after every step to "<prefix>.xtN".
+    const std::string * dump_xt = nullptr;
+    // Diagnostic: print the Fn split-point hidden-state checksum each step.
+    bool dump_hf = false;
+    // Use the materialised softmax(QK^T)V path instead of flash attention.
+    // Slower and needs a 2.1 GiB arena, but useful for cross-checking.
+    bool explicit_attn = false;
+};
+
+struct DitStats {
+    int64_t full_steps = 0, cached_steps = 0;
+    std::vector<float> diff_cond, diff_uncond;   // per-step relative L1
+};
+
+class Dit {
+  public:
+    Dit(ggml_backend_t backend, const Model & model, const DitOptions & opt);
+    ~Dit();
+
+    // Build / rebind the graphs for one request.
+    //   cond: [T, 512] time-major preflow output (prompt ++ target)
+    //   prompt_frames: leading frames that belong to the reference
+    //   target_frames: frames to generate
+    //   ref_mel: [prompt_frames, 128] normalized reference mel (fixed prefix)
+    void prepare(const std::vector<float> & cond, int64_t prompt_frames, int64_t target_frames,
+                 const std::vector<float> & ref_mel);
+
+    // Run the Euler sampler. noise is [target_frames, 128].
+    std::vector<float> sample(const std::vector<float> & noise, DitStats * stats = nullptr);
+
+    // Single DiT evaluation: returns the raw velocity field for the target
+    // region, [target_frames, 128] for the positive lane. Used for parity
+    // checks that isolate the denoiser from the sampler.
+    std::vector<float> velocity(const std::vector<float> & latent, float t, int lane = 0);
+
+  private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace svs
+
+
+
+
