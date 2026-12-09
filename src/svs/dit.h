@@ -29,6 +29,14 @@ struct DitOptions {
     float   residual_threshold = 0.06f;
     int64_t max_continuous_cached = 3;
     int     taylor_order = 1;
+    // Uncond reuse (see gsv.cpp): on odd steps skip the negative CFG branch and
+    // reuse/extrapolate it instead.  0 = off, 1 = hold last, 2 = linear
+    // extrapolation 2*neg[k-1] - neg[k-2].
+    //
+    // DEFAULT OFF: the plumbing works (g_pos runs, time drops) but the Pos
+    // graph does not yet reproduce lane 0 of the full graph
+    // (SVS_CHECK_POS=1 -> max|lane0 diff| 2.2 at step 1), so results are wrong.
+    int     uncond_reuse = 0;
     // Debug: if non-null, write the latent after every step to "<prefix>.xtN".
     const std::string * dump_xt = nullptr;
     // Diagnostic: print the Fn split-point hidden-state checksum each step.
@@ -42,7 +50,7 @@ struct DitOptions {
 };
 
 struct DitStats {
-    int64_t full_steps = 0, cached_steps = 0;
+    int64_t full_steps = 0, cached_steps = 0, uncond_reused = 0;
     std::vector<float> diff_cond, diff_uncond;   // per-step relative L1
 };
 
@@ -73,6 +81,9 @@ class Dit {
 };
 
 } // namespace svs
+
+
+
 
 
 

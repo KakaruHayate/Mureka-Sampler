@@ -270,6 +270,7 @@ int main(int argc, char ** argv) {
         opt.dump_hf = has_flag(argc, argv, "--dump-hf");
         opt.explicit_attn = has_flag(argc, argv, "--explicit-attn");
         opt.fused_attn = has_flag(argc, argv, "--fused-attn");
+        opt.uncond_reuse = std::stoi(arg(argc, argv, "--uncond-reuse", "0"));
         if (opt.fn_blocks < 1 || opt.fn_blocks > svs::kLayers)
             throw std::runtime_error("--cache-fn must be in [1, 22]");
 
@@ -339,6 +340,9 @@ int main(int argc, char ** argv) {
             if (opt.cache) {
                 const double hit_pct = 100.0 * static_cast<double>(stats.cached_steps) /
                                        static_cast<double>(stats.full_steps + stats.cached_steps);
+                if (stats.uncond_reused > 0)
+                    std::printf("[svs] uncond reuse: %lld/%lld steps skipped the negative branch\n",
+                                (long long) stats.uncond_reused, (long long) steps);
                 std::printf("[svs] dbcache: full=%lld cached=%lld (%.1f%% hits) fn=%lld warmup=%lld rdt=%.4f\n",
                             (long long) stats.full_steps, (long long) stats.cached_steps, hit_pct,
                             (long long) opt.fn_blocks, (long long) opt.warmup_steps, opt.residual_threshold);
@@ -424,6 +428,9 @@ int main(int argc, char ** argv) {
         return 1;
     }
 }
+
+
+
 
 
 

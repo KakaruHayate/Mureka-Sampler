@@ -1,4 +1,4 @@
-// SoulX-Singer SVS runtime -- DiT implementation.
+﻿// SoulX-Singer SVS runtime -- DiT implementation.
 //
 // CFG lane layout: both lanes are fused into ONE sequence of 2T tokens so a
 // single graph computes both branches.
@@ -74,9 +74,12 @@ ggml_tensor * swiglu_ffn(ggml_context * ctx, ggml_tensor * x, const Model & m, c
 // score tensor, but is kept as a debugging reference.
 ggml_tensor * self_attn(ggml_context * ctx, ggml_tensor * x, ggml_tensor * kq_mask,
                         ggml_tensor * rope_pos, const Model & m, const std::string & lp,
-                        int64_t n_lane, int64_t n_prompt, int64_t n_target,
+                        int64_t n_tokens, int64_t n_prompt, int64_t n_target,
                         bool explicit_attn, bool fused_attn) {
-    const int64_t n_total = 2 * n_lane;
+    // In Pos mode the caller passes the single-lane length, so n_tokens is
+    // already the fused length; the 2-lane case passes 2*(prompt+target).
+    const int64_t n_total = n_tokens;
+    const bool single_lane = (n_total == n_prompt + n_target);
 
     ggml_tensor * q = ggml_mul_mat(ctx, m.w.get(lp + "self_attn.q_proj.weight"), x);
     ggml_tensor * k = ggml_mul_mat(ctx, m.w.get(lp + "self_attn.k_proj.weight"), x);
@@ -155,8 +158,15 @@ ggml_tensor * self_attn(ggml_context * ctx, ggml_tensor * x, ggml_tensor * kq_ma
         return ggml_cont_2d(ctx, ggml_cont(ctx, fa), kHidden, n);              // {kHidden, n}
     };
 
-    ggml_tensor * o0 = attn_one(0, n_lane);                 // {kHidden, T}
-    ggml_tensor * o1 = attn_one(n_lane + n_prompt, n_target); // {kHidden, L}
+    if (single_lane) {
+        // Uncond reuse: only lane 0 is in the graph, so one maskless call and
+        // no reassembly at all.
+        return ggml_mul_mat(ctx, m.w.get(lp + "self_attn.o_proj.weight"), attn_one(0, n_total));
+    }
+
+    const int64_t n_lane = n_total / 2;
+    ggml_tensor * o0 = attn_one(0, n_lane);                   // {kHidden, T}
+    ggml_tensor * o1 = attn_one(n_lane + n_prompt, n_target);  // {kHidden, L}
 
     // Rebuild {kHidden, 2T}: lane 0, then zeros standing in for lane 1's
     // (unused) prefix region, then lane 1's target region. The zeros are
@@ -178,7 +188,7 @@ ggml_tensor * self_attn(ggml_context * ctx, ggml_tensor * x, ggml_tensor * kq_ma
 //   Full   : embed -> layers[0,22) -> head, plus the Mn residual for the
 //            TaylorSeer anchor refresh
 //   Cached : embed -> layers[0, fn) -> +rm_pred -> head   (skips Mn)
-enum class GraphMode { Full, Cached };
+enum class GraphMode { Full, Cached, Pos };
 
 struct GraphHandles {
     ggml_context * ctx = nullptr;
@@ -222,6 +232,8 @@ struct Dit::Impl {
     // DBCache graphs. Only the ones the current mode needs are built.
     GraphHandles g_full;    // complete graph (miss step, and the no-cache baseline)
     GraphHandles g_cached;  // embed -> layers[0, fn) + rm_pred -> head
+    GraphHandles g_pos;     // lane 0 only (uncond reuse: the neg branch is skipped)
+    GraphHandles g_neg;     // unused; reserved
     // One arena shared by every graph: they run strictly sequentially, so
     // their intermediates can overlap. Without this, 5 separate arenas blow
     // past 8 GB VRAM alongside the 2.8 GB of weights.
@@ -254,7 +266,7 @@ struct Dit::Impl {
         g = GraphHandles{};
     }
     void free_graphs() {
-        free_one(g_full); free_one(g_cached);
+        free_one(g_full); free_one(g_cached); free_one(g_pos);
     }
 
     void free_all() {
@@ -357,7 +369,13 @@ GraphHandles Dit::Impl::build_graph(GraphMode mode, int64_t fn_blocks) {
     g.ctx = ctx;
 
     const int64_t T = total, L = target_frames, P = prompt_frames, N = 2 * T;
+    // Pos mode computes lane 0 only, so the fused sequence is just T long.
+    const bool single_lane = (mode == GraphMode::Pos);
     ggml_tensor * rope_pos = rope_pos_;
+    // Pos mode only has lane 0, i.e. T tokens, and rope requires
+    // pos->ne[0] == q->ne[2]. The first T entries of rope_pos_ are exactly
+    // lane 0's position ramp.
+    if (single_lane) rope_pos = ggml_view_1d(ctx, rope_pos_, T, 0);
 
     // ---- inputs ----
     ggml_tensor * lat = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kMelDim, L);
@@ -370,31 +388,38 @@ GraphHandles Dit::Impl::build_graph(GraphMode mode, int64_t fn_blocks) {
     g.t      = tt;
     g.ref    = ref;
 
-    // Both CFG lanes live in one batch: lane 0 = [prompt | xt], lane 1 = [0 | xt]
-    // with the additive key mask removing lane 1's prefix keys.
-    // The negative lane needs a zero prefix. Derive it from `ref` (a graph
-    // input we always upload) rather than from a fresh ggml_new_tensor: the
-    // latter is uninitialised arena memory, and 0 * NaN/Inf stays NaN/Inf, so
-    // it silently poisons the attention scores of the whole fused batch.
-    ggml_tensor * zeros = ggml_scale(ctx, ref, 0.0f);                         // {128, P}, exact 0
-    ggml_tensor * pos   = ggml_concat(ctx, ref,   lat, 1);                    // {128, T}
-    ggml_tensor * neg   = ggml_concat(ctx, zeros, lat, 1);                    // {128, T}
-    ggml_tensor * x     = ggml_concat(ctx, pos, neg, 2);                      // {128, T, 2}
-    x = ggml_cont(ctx, ggml_reshape_2d(ctx, x, kMelDim, N));                  // {128, 2T}
+    // Lane 0 = [prompt | xt]. In Pos mode that is the whole sequence.
+    ggml_tensor * pos = ggml_concat(ctx, ref, lat, 1);                        // {128, T}
+    ggml_tensor * x   = pos;
+    if (!single_lane) {
+        // Lane 1 = [0 | xt], with the additive key mask removing its prefix keys.
+        // The zero prefix is derived from `ref` (always uploaded) rather than
+        // from a fresh ggml_new_tensor: that would be uninitialised arena
+        // memory, and 0 * NaN/Inf stays NaN/Inf.
+        ggml_tensor * zeros = ggml_scale(ctx, ref, 0.0f);                     // {128, P}, exact 0
+        ggml_tensor * neg   = ggml_concat(ctx, zeros, lat, 1);                // {128, T}
+        x = ggml_concat(ctx, pos, neg, 2);                                    // {128, T, 2}
+        x = ggml_cont(ctx, ggml_reshape_2d(ctx, x, kMelDim, N));              // {128, 2T}
+    }
 
     // mel_mlp
     ggml_tensor * h = ggml_mul_mat(ctx, model.w.get("dit.mel_mlp.0.weight"), x);
     h = ggml_add(ctx, h, model.w.get("dit.mel_mlp.0.bias"));
     h = ggml_silu(ctx, h);
     h = ggml_mul_mat(ctx, model.w.get("dit.mel_mlp.2.weight"), h);
-    h = ggml_add(ctx, h, model.w.get("dit.mel_mlp.2.bias"));                  // {1024, 2T}
+    h = ggml_add(ctx, h, model.w.get("dit.mel_mlp.2.bias"));                  // {1024, NF}
 
     // cond: lane 0 = cond_proj, lane 1 = cond_mlp(zeros) (a constant vector)
-    ggml_tensor * c0 = ggml_reshape_3d(ctx, cond_proj, kHidden, T, 1);
-    ggml_tensor * c1 = ggml_repeat(ctx, ggml_reshape_3d(ctx, uncond_vec, kHidden, 1, 1),
-                                   ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kHidden, T, 1));
-    ggml_tensor * c  = ggml_concat(ctx, c0, c1, 2);                           // {1024, T, 2}
-    c = ggml_cont(ctx, ggml_reshape_2d(ctx, c, kHidden, N));
+    ggml_tensor * c = nullptr;
+    if (single_lane) {
+        c = ggml_cont(ctx, ggml_reshape_2d(ctx, cond_proj, kHidden, T));      // {1024, T}
+    } else {
+        ggml_tensor * c0 = ggml_reshape_3d(ctx, cond_proj, kHidden, T, 1);
+        ggml_tensor * c1 = ggml_repeat(ctx, ggml_reshape_3d(ctx, uncond_vec, kHidden, 1, 1),
+                                       ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kHidden, T, 1));
+        ggml_tensor * cc = ggml_concat(ctx, c0, c1, 2);                       // {1024, T, 2}
+        c = ggml_cont(ctx, ggml_reshape_2d(ctx, cc, kHidden, N));
+    }
     h = ggml_add(ctx, h, c);
     ggml_tensor * h_embed = h;
 
@@ -416,14 +441,15 @@ GraphHandles Dit::Impl::build_graph(GraphMode mode, int64_t fn_blocks) {
         return ggml_cont(ctx, v);                                             // {1024, 1}
     };
 
-    const int64_t end_layer = (mode == GraphMode::Full) ? kLayers : fn_blocks;
+    // Only the cached graph stops early; Full and Pos both run every layer.
+    const int64_t end_layer = (mode == GraphMode::Cached) ? fn_blocks : kLayers;
     g.graph = ggml_new_graph_custom(ctx, 32768, false);
 
     ggml_tensor * hf = nullptr;
     for (int64_t li = 0; li < end_layer; ++li) {
         const std::string lp = "dit.layers." + std::to_string(li) + ".";
         ggml_tensor * n  = adaptive_rms(ctx, h, scale_at(2 * li));
-        h = ggml_add(ctx, h, self_attn(ctx, n, kq_mask, rope_pos, model, lp, T, P, L,
+        h = ggml_add(ctx, h, self_attn(ctx, n, kq_mask, rope_pos, model, lp, single_lane ? T : N, P, L,
                                   opt.explicit_attn, opt.fused_attn));
         ggml_tensor * n2 = adaptive_rms(ctx, h, scale_at(2 * li + 1));
         h = ggml_add(ctx, h, swiglu_ffn(ctx, n2, model, lp));
@@ -445,10 +471,18 @@ GraphHandles Dit::Impl::build_graph(GraphMode mode, int64_t fn_blocks) {
     o = ggml_mul_mat(ctx, model.w.get("dit.mel_out_mlp.2.weight"), o);
     o = ggml_add(ctx, o, model.w.get("dit.mel_out_mlp.2.bias"));              // {128, 2T}
 
-    // keep the target region of each lane: {128, L, 2}
-    ggml_tensor * p3 = ggml_cont(ctx, ggml_reshape_3d(ctx, o, kMelDim, T, 2));
-    ggml_tensor * pred = ggml_view_3d(ctx, p3, kMelDim, L, 2, p3->nb[1], p3->nb[2], P * p3->nb[1]);
-    pred = ggml_cont(ctx, pred);
+    // keep the target region of each lane
+    ggml_tensor * pred = nullptr;
+    if (single_lane) {
+        // {128, T} -> target region [P, T) = {128, L}
+        pred = ggml_view_2d(ctx, o, kMelDim, L, o->nb[1], P * o->nb[1]);
+        pred = ggml_cont(ctx, pred);
+    } else {
+        // {128, L, 2}
+        ggml_tensor * p3 = ggml_cont(ctx, ggml_reshape_3d(ctx, o, kMelDim, T, 2));
+        pred = ggml_view_3d(ctx, p3, kMelDim, L, 2, p3->nb[1], p3->nb[2], P * p3->nb[1]);
+        pred = ggml_cont(ctx, pred);
+    }
     ggml_set_output(pred);
     g.pred = pred;
     ggml_build_forward_expand(g.graph, pred);
@@ -571,8 +605,12 @@ void Dit::prepare(const std::vector<float> & cond, int64_t prompt_frames, int64_
             // per graph and would OOM).
             if (s.opt.residual_threshold > 0.0f)
                 s.g_cached = s.build_graph(GraphMode::Cached, s.opt.fn_blocks);
+            if (s.opt.uncond_reuse > 0 && !s.opt.explicit_attn && !s.opt.fused_attn)
+                s.g_pos = s.build_graph(GraphMode::Pos, s.opt.fn_blocks);
         } else {
             s.g_full = s.build_graph(GraphMode::Full, s.opt.fn_blocks);
+            if (s.opt.uncond_reuse > 0 && !s.opt.explicit_attn && !s.opt.fused_attn)
+                s.g_pos = s.build_graph(GraphMode::Pos, s.opt.fn_blocks);
         }
     }
 
@@ -623,6 +661,17 @@ std::vector<float> Dit::sample(const std::vector<float> & noise, DitStats * stat
     bool have_prev_vel = false;
     // Decided at the end of the previous step: exactly ONE graph runs per step.
     bool want_cached = false;
+    // ---- Uncond reuse (from gsv.cpp) ----
+    // On odd steps the negative CFG branch is skipped: reuse the last computed
+    // one (ur=1) or extrapolate linearly, neg[k] = 2*neg[k-1] - neg[k-2] (ur=2).
+    // Only valid without the block cache: a cached step already runs a
+    // different graph variant, and combining both needs a 4th graph.
+    const int ur = use_cache ? 0 : s.opt.uncond_reuse;
+    const bool cfg_on = s.opt.guidance > 1e-5f;
+    const bool reuse_on = ur > 0 && cfg_on && s.g_pos.graph;
+    std::vector<float> h_neg(reuse_on ? lane : 0);
+    std::vector<float> h_neg_prev(reuse_on ? lane : 0);
+    int64_t neg_count = 0;
 
     if (stats) {
         stats->full_steps = stats->cached_steps = 0;
@@ -639,7 +688,46 @@ std::vector<float> Dit::sample(const std::vector<float> & noise, DitStats * stat
                            (s.opt.max_continuous_cached < 0 ||
                             s.continuous < s.opt.max_continuous_cached);
 
-        if (use_cache && allow) {
+        // ---- decide whether this step needs the negative branch at all ----
+        bool do_neg = true;
+        if (reuse_on) {
+            const bool odd = (step & 1) != 0;
+            if (odd && neg_count >= 1) {
+                if (ur >= 2 && neg_count >= 2) {
+                    // linear extrapolation over the last two computed values
+                    for (size_t i = 0; i < lane; ++i)
+                        h_neg[i] = 2.0f * h_neg[i] - h_neg_prev[i];
+                }
+                do_neg = false;
+            }
+        }
+
+        if (!do_neg) {
+            // ---- positive-only step: lane 0 through all layers, neg reused ----
+            ggml_backend_tensor_set(s.g_pos.latent, xt.data(), 0, xt.size() * sizeof(float));
+            ggml_backend_tensor_set(s.g_pos.t, feats.data(), 0, feats.size() * sizeof(float));
+            if (ggml_backend_graph_compute(s.backend, s.g_pos.graph) != GGML_STATUS_SUCCESS)
+                throw std::runtime_error("svs: dit pos step failed");
+            ggml_backend_tensor_get(s.g_pos.pred, pred.data(), 0, lane * sizeof(float));
+            std::memcpy(pred.data() + lane, h_neg.data(), lane * sizeof(float));
+            if (stats) ++stats->uncond_reused;
+            if (std::getenv("SVS_CHECK_POS")) {
+                // Debug: the pos graph must reproduce lane 0 of the full graph.
+                std::vector<float> full(lane * 2);
+                ggml_backend_tensor_set(s.g_full.latent, xt.data(), 0, xt.size() * sizeof(float));
+                ggml_backend_tensor_set(s.g_full.t, feats.data(), 0, feats.size() * sizeof(float));
+                if (ggml_backend_graph_compute(s.backend, s.g_full.graph) == GGML_STATUS_SUCCESS)
+                    ggml_backend_tensor_get(s.g_full.pred, full.data(), 0, full.size() * sizeof(float));
+                double mx = 0, den = 0;
+                for (size_t i = 0; i < lane; ++i) {
+                    mx = std::max(mx, static_cast<double>(std::fabs(full[i] - pred[i])));
+                    den += std::fabs(full[i]);
+                }
+                std::fprintf(stderr, "[check-pos] step=%lld max|lane0 diff|=%.3e relL1=%.3e\n",
+                             (long long) step, mx, mx * static_cast<double>(lane) / std::max(den, 1e-12));
+                std::memcpy(pred.data() + lane, full.data() + lane, lane * sizeof(float));
+            }
+        } else if (use_cache && allow) {
             // ---- cached step: embed + Fn + TaylorSeer residual + head ----
             const float k = static_cast<float>(step - s.anchor_step);
             for (int l = 0; l < 2; ++l) {
@@ -663,6 +751,13 @@ std::vector<float> Dit::sample(const std::vector<float> & noise, DitStats * stat
             if (ggml_backend_graph_compute(s.backend, s.g_full.graph) != GGML_STATUS_SUCCESS)
                 throw std::runtime_error("svs: dit full step failed");
             ggml_backend_tensor_get(s.g_full.pred, pred.data(), 0, pred.size() * sizeof(float));
+
+            // Remember the negative branch for the next reuse step.
+            if (reuse_on) {
+                h_neg_prev = h_neg;
+                std::memcpy(h_neg.data(), pred.data() + lane, lane * sizeof(float));
+                ++neg_count;
+            }
 
             if (use_cache) {
                 // Refresh the TaylorSeer anchors: rm = hm - hf, with the
@@ -762,6 +857,10 @@ std::vector<float> Dit::sample(const std::vector<float> & noise, DitStats * stat
 }
 
 } // namespace svs
+
+
+
+
 
 
 
