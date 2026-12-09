@@ -77,7 +77,7 @@ python tools/repack_svsw.py --fuse-qkv models/old.gu.bin models/old.guq.bin
 | 配置 | 耗时 |
 |---|---|
 | DiT denoise（基线，32 步，F16） | ~15 s |
-| DiT denoise + DBCache（默认阈值 0.15） | **~8–9 s**（56% 命中，mel cosine 0.9990）|
+| DiT denoise + DBCache（默认 accum=0.10） | **~7.6–7.8 s**（59.4% 命中，mel cosine 0.99942）|
 | Vocos | ~0.5 s |
 
 attention 的 k/v 已改为 F16（后端有 f32-q / f16-kv 的 tensor core 路径），
@@ -125,17 +125,23 @@ build/svs/svs_cli.exe `
 DBCache 默认关闭：
 
 ```
---cache                 启用 FnB0 缓存
---cache-fn 2            跳过 Mn 的 block 数（Fn）
---cache-threshold 0.06  velocity 相对 L1 变化阈值
---cache-max-cont 3      连续命中上限
---explicit-attn         用显式 attention（参考实现，占 2.1 GB）
---no-f16-attn           attention 的 k/v 用 F32（默认用 F16，约慢 2.5×）
---fused-attn            融合 2T 序列的 flash attention（A/B 对照，慢 25%）
---cache-downsample N    命中度量按每 N 帧求值（默认 4）
---cache-max-accum X     漂移累计超过 X 强制全算（默认 0=关，max-cont 的替代保险）
---no-coopmat2           全局关闭 coopmat2（逐位可复现，2.4–3.0× 慢）
+--cache                  启用 FnB0 缓存
+--cache-fn 2             跳过 Mn 的 block 数（Fn）
+--cache-threshold 0.15   velocity 相对 L1 变化阈值
+--cache-max-cont 12      连续命中上限
+--cache-downsample 1     命中度量按每 N 帧求值（1 = 全帧；不要用 4，见下）
+--cache-max-accum 0.10   漂移累计超过该值强制全算（0 = 关）
+--explicit-attn          用显式 attention（参考实现，占 2.1 GB）
+--no-f16-attn            attention 的 k/v 用 F32（默认用 F16，约慢 2.5×）
+--fused-attn             融合 2T 序列的 flash attention（A/B 对照，慢 25%）
+--no-coopmat2            全局关闭 coopmat2（逐位可复现，2.4–3.0× 慢）
 ```
+
+`--cache-max-accum` 和 `--cache-downsample 1` 是**稳定性要求**，不只是调优：
+`downsample=4` 时残差只按 1/4 帧采样却做硬阈值判定，GPU 的逐次数值差异会翻转
+cached/full 决策，同一配置可能给出 cosine 0.999 或 0.605。默认值经扫描选定
+（32 步：59.4% 命中，mel cosine 0.99942 vs 无缓存）；[NOTES.md](NOTES.md) 的
+`## DBCache 参数扫描` 一节有完整的前沿表。
 
 ## 参考实现与对拍
 

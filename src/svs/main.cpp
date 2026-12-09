@@ -266,14 +266,14 @@ int main(int argc, char ** argv) {
         opt.fn_blocks = std::stoll(arg(argc, argv, "--cache-fn", "2"));
         opt.warmup_steps = std::stoll(arg(argc, argv, "--cache-warmup", "4"));
         opt.residual_threshold = std::stof(arg(argc, argv, "--cache-threshold", "0.15"));
-        opt.max_continuous_cached = std::stoll(arg(argc, argv, "--cache-max-cont", "3"));
+        opt.max_continuous_cached = std::stoll(arg(argc, argv, "--cache-max-cont", "12"));
         opt.dump_hf = has_flag(argc, argv, "--dump-hf");
         opt.explicit_attn = has_flag(argc, argv, "--explicit-attn");
         opt.fused_attn = has_flag(argc, argv, "--fused-attn");
         opt.f16_attn = !has_flag(argc, argv, "--no-f16-attn");
         opt.uncond_reuse = std::stoi(arg(argc, argv, "--uncond-reuse", "0"));
-        opt.cache_downsample = std::stoi(arg(argc, argv, "--cache-downsample", "4"));
-        opt.cache_max_accum = std::stof(arg(argc, argv, "--cache-max-accum", "0"));
+        opt.cache_downsample = std::stoi(arg(argc, argv, "--cache-downsample", "1"));
+        opt.cache_max_accum = std::stof(arg(argc, argv, "--cache-max-accum", "0.10"));
         if (opt.fn_blocks < 1 || opt.fn_blocks > svs::kLayers)
             throw std::runtime_error("--cache-fn must be in [1, 22]");
 
