@@ -144,10 +144,64 @@ def merge_gate_up(path_in, path_out):
     print("[repack] header=%d data=%d total=%d" % (hb, db, hb + db))
 
 
+def merge_qkv(path_in, path_out):
+    """q_proj + k_proj + v_proj -> one qkv_proj {kHidden, 3*kHidden}."""
+    version, cfg, entries, data = read_container(path_in)
+    names = {e["name"] for e in entries}
+
+    pairs = [e["name"] for e in entries if e["name"].endswith("self_attn.q_proj.weight")]
+    if not pairs:
+        raise SystemExit("no self_attn.q_proj.weight entries found")
+
+    out_entries, blobs = [], []
+    off = 0
+    merged = 0
+    for e in entries:
+        nm = e["name"]
+        if nm.endswith("self_attn.q_proj.weight"):
+            base = nm[: -len("q_proj.weight")]
+            parts = []
+            for tag in ("q_proj.weight", "k_proj.weight", "v_proj.weight"):
+                full = base + tag
+                if full not in names:
+                    raise SystemExit("missing " + full)
+                parts.append(next(x for x in entries if x["name"] == full))
+            if any(pp["dtype"] != e["dtype"] for pp in parts):
+                raise SystemExit("dtype mismatch in " + base)
+            if any(pp["dims"][0] != e["dims"][0] for pp in parts):
+                raise SystemExit("kHidden mismatch in " + base)
+            buf = b"".join(data[pp["offset"]:pp["offset"] + pp["nbytes"]] for pp in parts)
+            out_entries.append({
+                "name": base + "qkv_proj.weight",
+                "ndim": e["ndim"],
+                "dtype": e["dtype"],
+                "dims": [e["dims"][0], sum(pp["dims"][1] for pp in parts)],
+                "offset": off,
+                "nbytes": len(buf),
+            })
+            blobs.append(pad8(buf))
+            off += len(pad8(buf))
+            merged += 1
+            continue
+        if nm.endswith(("self_attn.k_proj.weight", "self_attn.v_proj.weight")):
+            continue
+        out_entries.append({**e, "offset": off})
+        b = data[e["offset"]:e["offset"] + e["nbytes"]]
+        blobs.append(pad8(b))
+        off += len(pad8(b))
+
+    hb, db = write_container(path_out, version, cfg, out_entries, b"".join(blobs))
+    print("[repack] %s -> %s" % (path_in, path_out))
+    print("[repack] fused %d q/k/v triples, tensors %d -> %d"
+          % (merged, len(entries), len(out_entries)))
+    print("[repack] header=%d data=%d total=%d" % (hb, db, hb + db))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--gate-up", nargs=2, metavar=("IN", "OUT"))
+    ap.add_argument("--fuse-qkv", nargs=2, metavar=("IN", "OUT"))
     ap.add_argument("--match", default="dit.layers.0.mlp")
     ap.add_argument("paths", nargs="*")
     a = ap.parse_args()
@@ -165,6 +219,9 @@ def main():
         return 0
     if a.gate_up:
         merge_gate_up(a.gate_up[0], a.gate_up[1])
+        return 0
+    if a.fuse_qkv:
+        merge_qkv(a.fuse_qkv[0], a.fuse_qkv[1])
         return 0
     ap.print_help()
     return 1
