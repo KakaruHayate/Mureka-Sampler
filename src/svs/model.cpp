@@ -92,12 +92,20 @@ std::shared_ptr<Model> load_model(const std::string & path, ggml_backend_t backe
     if (!model->ctx) throw std::runtime_error("svs: ggml_init failed");
 
     for (const auto & e : entries) {
-        const ggml_type type = e.dtype == 1 ? GGML_TYPE_F16 : GGML_TYPE_F32;
+        const ggml_type type = e.dtype == 1 ? GGML_TYPE_F16
+                             : e.dtype == 2 ? GGML_TYPE_Q8_0
+                                            : GGML_TYPE_F32;
         ggml_tensor * t = e.ndim == 1 ? ggml_new_tensor_1d(model->ctx, type, e.dims[0])
                         : e.ndim == 2 ? ggml_new_tensor_2d(model->ctx, type, e.dims[0], e.dims[1])
                         : e.ndim == 3 ? ggml_new_tensor_3d(model->ctx, type, e.dims[0], e.dims[1], e.dims[2])
                                       : ggml_new_tensor_4d(model->ctx, type, e.dims[0], e.dims[1], e.dims[2], e.dims[3]);
         if (!t) throw std::runtime_error("svs: tensor alloc failed for " + e.name);
+        // The exporter writes ggml's exact row layout, so the byte counts must
+        // agree; catching this here beats a bounds assert during upload.
+        if (e.nbytes != ggml_nbytes(t))
+            throw std::runtime_error("svs: size mismatch for " + e.name + " (" +
+                                     std::to_string(e.nbytes) + " vs " +
+                                     std::to_string(ggml_nbytes(t)) + ")");
         ggml_set_name(t, e.name.c_str());
         model->w.add(e.name, t);
     }
@@ -125,6 +133,27 @@ std::shared_ptr<Model> load_model(const std::string & path, ggml_backend_t backe
     return model;
 }
 
+namespace {
+
+// Read `n` elements of `t` as float, whatever storage type it uses. Needed
+// because the modulation bank is assembled from weights that may be F16.
+void read_as_f32(ggml_tensor * t, float * dst, int64_t n) {
+    if (static_cast<int64_t>(ggml_nelements(t)) != n)
+        throw std::runtime_error("svs: read_as_f32 element count mismatch for " +
+                                 std::string(t->name));
+    if (t->type == GGML_TYPE_F32) {
+        ggml_backend_tensor_get(t, dst, 0, static_cast<size_t>(n) * sizeof(float));
+    } else if (t->type == GGML_TYPE_F16) {
+        std::vector<ggml_fp16_t> tmp(static_cast<size_t>(n));
+        ggml_backend_tensor_get(t, tmp.data(), 0, static_cast<size_t>(n) * sizeof(ggml_fp16_t));
+        ggml_fp16_to_fp32_row(tmp.data(), dst, n);
+    } else {
+        throw std::runtime_error("svs: read_as_f32 unsupported type for " + std::string(t->name));
+    }
+}
+
+} // namespace
+
 void build_modulation_bank(Model & model, ggml_backend_t backend) {
     // 22 layers x 2 projections = 44 blocks of {1024, 1024} weights.
     const int64_t blocks = 2 * kLayers;
@@ -137,8 +166,13 @@ void build_modulation_bank(Model & model, ggml_backend_t backend) {
     ggml_context * ctx = ggml_init(ip);
     if (!ctx) throw std::runtime_error("svs: modulation bank ggml_init failed");
 
-    ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kHidden, rows);
-    ggml_tensor * b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, rows);
+    // Match the storage type of the layers it is assembled from, so an F16
+    // checkpoint also gets an F16 bank (184 MB -> 92 MB).
+    ggml_tensor * src0 = model.w.get("dit.layers.0.input_layernorm.to_weight.weight");
+    const ggml_type bank_type = (src0 && src0->type == GGML_TYPE_F16) ? GGML_TYPE_F16 : GGML_TYPE_F32;
+
+    ggml_tensor * w = ggml_new_tensor_2d(ctx, bank_type, kHidden, rows);
+    ggml_tensor * b = ggml_new_tensor_1d(ctx, bank_type, rows);
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
     if (!buf) { ggml_free(ctx); throw std::runtime_error("svs: modulation bank alloc failed"); }
 
@@ -151,12 +185,21 @@ void build_modulation_bank(Model & model, ggml_backend_t backend) {
             ggml_tensor * sw = model.w.get(name + "weight");   // {1024, 1024}
             ggml_tensor * sb = model.w.get(name + "bias");     // {1024}
             const int64_t off = (2 * li + k) * kHidden;
-            ggml_backend_tensor_get(sw, wbuf.data() + off * kHidden, 0, kHidden * kHidden * sizeof(float));
-            ggml_backend_tensor_get(sb, bbuf.data() + off, 0, kHidden * sizeof(float));
+            read_as_f32(sw, wbuf.data() + off * kHidden, kHidden * kHidden);
+            read_as_f32(sb, bbuf.data() + off, kHidden);
         }
     }
-    ggml_backend_tensor_set(w, wbuf.data(), 0, wbuf.size() * sizeof(float));
-    ggml_backend_tensor_set(b, bbuf.data(), 0, bbuf.size() * sizeof(float));
+    if (bank_type == GGML_TYPE_F16) {
+        std::vector<ggml_fp16_t> h(static_cast<size_t>(rows) * kHidden);
+        ggml_fp32_to_fp16_row(wbuf.data(), h.data(), static_cast<int64_t>(h.size()));
+        ggml_backend_tensor_set(w, h.data(), 0, h.size() * sizeof(ggml_fp16_t));
+        std::vector<ggml_fp16_t> hb(static_cast<size_t>(rows));
+        ggml_fp32_to_fp16_row(bbuf.data(), hb.data(), rows);
+        ggml_backend_tensor_set(b, hb.data(), 0, hb.size() * sizeof(ggml_fp16_t));
+    } else {
+        ggml_backend_tensor_set(w, wbuf.data(), 0, wbuf.size() * sizeof(float));
+        ggml_backend_tensor_set(b, bbuf.data(), 0, bbuf.size() * sizeof(float));
+    }
 
     model.mod_bank_w = w;
     model.mod_bank_b = b;

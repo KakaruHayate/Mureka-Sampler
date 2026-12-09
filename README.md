@@ -17,8 +17,32 @@ Scaling the UTAU sampler through pre-trained generative models.
 | **M0** | ggml v0.19.0 + Vulkan 构建与全量算子验证 | **完成**（16617/16617 算子测试通过）|
 | **M1** | 纯净 SVS runtime（DiT + Vocos）逐阶段对拍 | **完成** |
 | — | DBCache FnB0 + TaylorSeer 一阶 | **完成** |
-| **M2** | 精度与量化（F16 / Q8 混合） | 未开始 |
+| **M2** | 精度与量化：F16 权重、Q8_0 混合权重 | **完成**（F16 激活计算未做）|
 | **M3** | Vulkan kernel 级优化 | 未开始 |
+
+### 精度 / 量化（M2）
+
+三种权重格式都支持，用 `tools/export_svs.py --dtype` 导出。峰值显存为整条
+流水线（diT 32 步 + Vocos）。denoise 为同批次交错测量的 3 次中位数。
+
+| 格式 | 文件 | 加载 | denoise(32) | 峰值显存 | vel_cond | waveform |
+|---|---|---|---|---|---|---|
+| `f32` | 2818 MB | 3817 ms | 32.8 s | 5337 MiB | 0.99999572 | 0.99992666 |
+| **`f16`（默认）** | **1410 MB** | **2495 ms** | **29.5 s** | **3953 MiB** | **0.99999583** | **0.99992521** |
+| `q8` | 801 MB | 1638 ms | 28.6 s | 3425 MiB | 0.99998958 | 0.99945252 |
+
+F16 是默认：体积和显存都减半，速度提升约 10%，而对拍指标与 F32 完全一致
+（差异在噪声内）。
+
+Q8_0 只量化 matmul 权重（DiT 22 层 + Vocos pwconv/head），norm/bias/卷积核/
+embedding 表保持 F16。它的显存比 F16 再省 528 MiB、加载再快 34%，但
+waveform cosine 从 0.99993 降到 0.99945 —— 是**可测的**下降，适合小显存场景，
+默认不启用。
+
+```powershell
+python tools/export_svs.py --checkpoint <model.pt> --out models/svs-f16.bin --dtype f16
+python tools/export_svs.py --checkpoint <model.pt> --out models/svs-q8.bin  --dtype q8
+```
 
 ### 对拍结果（Vulkan，对比 Python 参考）
 
@@ -51,19 +75,19 @@ cmake --build build/svs --config Release -j 8
 
 ## 权重
 
-`models/svs-f32.bin`（2.8 GB）不在仓库内。从 SoulX-Singer 官方 checkpoint 导出：
+`models/*.bin` 不在仓库内。从 SoulX-Singer 官方 checkpoint 导出（推荐 F16）：
 
 ```powershell
 python tools/export_svs.py `
   --checkpoint <path-to>/model.pt `
-  --out models/svs-f32.bin --dtype f32
+  --out models/svs-f16.bin --dtype f16
 ```
 
 ## 用法
 
 ```powershell
 build/svs/svs_cli.exe `
-  --model models/svs-f32.bin `
+  --model models/svs-f16.bin `
   --phoneset <dir>/phone_set.json `
   --prompt-meta <dir>/prompt_meta.json --target-meta <dir>/target_meta.json `
   --prompt-wav <dir>/prompt_24k.wav `
