@@ -49,6 +49,12 @@ struct DitOptions {
     // DEFAULT OFF: the plumbing works (g_pos runs, time drops) but the Pos
     // graph does not yet reproduce lane 0 of the full graph
     // (SVS_CHECK_POS=1 -> max|lane0 diff| 2.2 at step 1), so results are wrong.
+    // Flash attention with F16 keys/values. The Vulkan backend keeps separate FA
+    // pipelines per k/v type: with F32 k/v it runs the non-tensor-core FP32 path
+    // (~4.4 TFLOPS on a 2070, close to that card's 7.5 TFLOPS FP32 peak) while
+    // the matmuls reach 12-13.5 TFLOPS on tensor cores. F16 k/v selects the
+    // tensor-core kernels; q stays F32. Costs ~5e-4 relative precision on k/v.
+    bool    f16_attn = true;   // opt out with --no-f16-attn
     int     uncond_reuse = 0;
     // Debug: if non-null, write the latent after every step to "<prefix>.xtN".
     const std::string * dump_xt = nullptr;

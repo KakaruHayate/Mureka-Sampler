@@ -270,6 +270,7 @@ int main(int argc, char ** argv) {
         opt.dump_hf = has_flag(argc, argv, "--dump-hf");
         opt.explicit_attn = has_flag(argc, argv, "--explicit-attn");
         opt.fused_attn = has_flag(argc, argv, "--fused-attn");
+        opt.f16_attn = !has_flag(argc, argv, "--no-f16-attn");
         opt.uncond_reuse = std::stoi(arg(argc, argv, "--uncond-reuse", "0"));
         opt.cache_downsample = std::stoi(arg(argc, argv, "--cache-downsample", "4"));
         opt.cache_max_accum = std::stof(arg(argc, argv, "--cache-max-accum", "0"));
