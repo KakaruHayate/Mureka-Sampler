@@ -618,6 +618,79 @@ RoPE，那条经验不适用。
 
 ---
 
+## 启动开销剖析（以及为什么 pipeline 缓存没用）
+
+用 1 步运行 + 分段计时把启动拆开（`--stage mel`，总 4218 ms）：
+
+| 阶段 | 耗时 |
+|---|---|
+| Vulkan 后端初始化 | **1023 ms** |
+| 模型加载（GGUF，1.41 GB）| **2118 ms** |
+| mel 提取 + note scoring + conditioning | **1076 ms** |
+
+### pipeline / shader 编译缓存：死路，与驱动无关
+
+一开始怀疑「388 个 pipeline 每次启动都要驱动重新 JIT」，于是打了个
+`VkPipelineCache` 补丁（`createComputePipeline(g_vk_pipeline_cache, ...)` +
+磁盘序列化 + `GGML_VK_PIPELINE_CACHE` 环境变量）。
+
+结果两条都证伪：
+
+1. 加了计时点后 `ggml_vk_load_shaders` 实测只有 **5.4 ms**——**创建 388 个 pipeline
+   根本不是瓶颈**（NVIDIA 驱动有内部缓存）
+2. 就算能缓存也没用：`getPipelineCacheData` 在 NVIDIA 上只回写 **36 字节**
+   （Vulkan cache header，无实际内容）——NVIDIA 不支持 pipeline cache 序列化
+
+所以补丁**已整体回退**，没有收益的地方不该留代码。真正的启动开销是另外三块。
+
+### 顺带修掉 mel 前端的两个热点（-588 ms）
+
+追那 1076 ms 时发现 `fft.cpp` 和 `conditioning.cpp` 有两个同类问题：
+
+**(a) FFT 的每个 MAC 都在算 sin/cos**
+
+```cpp
+for (int k = 0; k < n; ++k)          // n = 1920
+    for (int q = 0; q < Q; ++q) {    // Q = 15
+        const int idx = ((long long) q * k) % n;          // 每 MAC 一次 int64 取模
+        const float c = std::cos(ang), s = std::sin(ang); // 每 MAC 两次超越函数
+```
+
+每帧 1920×15 = 28,800 对 `sin/cos`，加上 `radix2` 里每个 butterfly 也在算，合计
+约 42k 次/帧；321 帧 = **1350 万次超越函数**。而且 `ar/ai/br/bi` 每次调用都重新分配。
+
+修法（和之前修 iSTFT 同一套）：twiddle 表按 `(n, sign)` 缓存一次、内层用增量递推
+`ti += k; if (ti >= n) ti -= n` 代替取模、scratch 用 `thread_local` 复用。
+`radix2` 也改用同一张表的 `k * (n/len)` 索引。
+
+**(b) mel 投影把 sqrt 算了 128 遍**
+
+```cpp
+for (int m = 0; m < n_mels; ++m)      // 128
+    for (int b = 0; b < bins; ++b)    // 961
+        const float mag = std::sqrt(re[b]*re[b] + im[b]*im[b] + 1e-9f);  // 同一个值重算 128 次
+```
+
+每帧 123k 次开方，321 帧 = **3950 万次**，其中 128× 是纯冗余。把 `mag[]` 提到
+mel 循环外算一次，投影就退化成纯 MAC。
+
+| | 之前 | 之后 |
+|---|---|---|
+| mel 阶段（含后端 init + 加载）| 4218 ms | **3630 ms** |
+| 加载之后的部分 | 1076 ms | **~563 ms** |
+
+`reference_mel` 仍 **1.00000000**（max_abs 1.48e-4，twiddle 改成 float 表后的舍入），
+conditioning `0.99999956`、velocity `0.99999584 / 0.99999282` 全部不变。
+
+### 还没动的两块
+
+- **后端初始化 1023 ms**：不是 shader（5.4 ms）。可能是 Vulkan instance/物理设备
+  枚举（Windows 上装了多个 ICD 时会慢），未定位。
+- **模型加载 2118 ms**：1.41 GB 按张量逐个读 + 上传（521 次 `tensor_set`），
+  读速约 670 MB/s。可以试批量 staging buffer 减少提交次数，但这是一次性成本。
+
+---
+
 ## ggml 补丁：rope kernel 的 workgroup 占用率
 
 `patches/0001-rope-workgroup-occupancy.patch`（对 pristine submodule，6 个文件）。
