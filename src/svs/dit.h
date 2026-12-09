@@ -24,23 +24,38 @@ struct DitOptions {
     int64_t fn_blocks = 2;
     int64_t warmup_steps = 4;
     // Relative L1 velocity change below which the Mn block is skipped.
-    // 0.06 = 31% of steps cached, 1.35x, output at the run-to-run noise floor.
-    // 0.15-0.20 reaches ~2.2x but is audibly different.
-    // 0.15 measured as the best quality/time point with max_continuous_cached=3:
-    // 56% hits, mel cosine 0.9990 vs a no-cache run. 0.06 is the conservative
-    // choice (47% hits, cosine 0.9996).
+    // Swept 2026-12 on the 32-step config (see NOTES): the hit rate is capped by
+    // max_continuous_cached, not by this threshold -- 0.30 and 0.60 give the same
+    // 62.5% -- and raising the cap alone degrades quality hard (mc=32 hits 78% at
+    // cosine 0.65) because the residual estimate drifts. The accum gate below is
+    // what makes a high cap safe.
     float   residual_threshold = 0.15f;
-    int64_t max_continuous_cached = 3;
+    int64_t max_continuous_cached = 12;
     // Temporal downsampling factor for the hit/miss metric (ports the
     // dbcache_downsample idea from gsv.cpp: the diff is evaluated on every Nth
     // frame). Relative L1 is unchanged by subsampling, so the threshold keeps
     // its scale while the host-side work drops by the factor.
-    int     cache_downsample = 4;
+    //
+    // 1 here, NOT 4: at 4 the threshold comparison sits on a knife edge, and the
+    // GPU's run-to-run numeric differences flip cached/full decisions, which
+    // changes the whole cache pattern. Measured at mc=12/accum=0.10: ds=4 gave
+    // cosine 0.9979 / 0.9991 / 0.9993 over three runs (and once 0.605), while
+    // ds=1 gave 0.999418 / 0.999419 / 0.999418. The extra host work is ~1 ms/step.
+    int     cache_downsample = 1;
     // Accumulated residual-diff gate (ports max_accum from gsv.cpp). The metric
     // is summed across consecutive cached steps and a full step is forced once
     // the sum reaches this; 0 = off. This is the second safety gate that lets
-    // the threshold itself be raised.
-    float   cache_max_accum = 0.0f;
+    // the threshold itself be raised, and it also pins the cache pattern, which
+    // is what makes the result reproducible at all.
+    //
+    // Stable frontier at ds=1, mc=12 (32 steps, threshold 0.15):
+    //   0.10 -> 59.4% hits, mel cosine 0.999418  <- chosen
+    //   0.15 -> 59.4% hits, cosine 0.99575
+    //   0.20 -> 65.6% hits, cosine 0.99186
+    //   0.30 -> 65.6% hits, cosine 0.98159
+    // The old defaults (mc=3, gate off, ds=4) were 56.2% at 0.999004, so 0.10
+    // wins on both axes.
+    float   cache_max_accum = 0.10f;
     int     taylor_order = 1;
     // Uncond reuse (see gsv.cpp): on odd steps skip the negative CFG branch and
     // reuse/extrapolate it instead.  0 = off, 1 = hold last, 2 = linear
