@@ -569,19 +569,46 @@ gsv.cpp 的 ur=2 更优说明它的 neg 更平滑（模型/cfg 不同）。
 → `cached ≈ 0.31 s ≈ full 的 42%`。fn=2 只省了前 20 层，剩下的每步固定开销
 （host 拼装/上传/同步）约 0.2 s，是后续可继续压的部分。
 
-### 3. ggml-audio-patch 的融合算子（未做）
+### 3. ggml-audio-patch 的融合算子（已调研，**否决**）
 
-`patches/0001-ggml-audio-patch-port-on-llamacpp.patch`（327 KB）。提供
-`ggml_layernorm_affine`（`norm → add → mul → add` → 1 节点）、
-`ggml_add_act`（bias+激活，含 mish）、`conv_pos`，**都带 Vulkan shader**
-（CI 用 lavapipe 覆盖，`test_add_act.cpp` max|diff| 2.4e-7）。
-它对自己的 DiT 实测 -12.6%。
+`patches/0001-ggml-audio-patch-port-on-llamacpp.patch`（327 KB，31 个文件，
+1402 行 `ggml-cpu/ops.cpp`、819 行 `ggml.c`、726 行 `ggml-vulkan.cpp`）。提供
+`ggml_layernorm_affine`、`ggml_add_act`（bias+激活）、`conv_direct_1d`、`gru`、
+`qvac` 等，都带 Vulkan shader。gsv.cpp 对它的 DiT 实测 -12.6%。
 
-> 更正 M0 阶段的调研笔记：当时记「Supertonic 融合算子没有 Vulkan shader，
-> 不值得回移」，这是错的。
+**但对我们是零收益，因为目标算子后端已经融合了：**
 
-对我们的预期收益有限：`adaptive_rms` 只有 `rms_norm → mul` 两步，而
-ggml-vulkan 自身有 RMS_NORM+MUL 融合，perf log 里 45 次 RMS_NORM 合计 7.7 ms/步。
+| 我们图里的模式 | 补丁想替换成 | ggml-vulkan 现状 |
+|---|---|---|
+| `adaptive_rms` = `rms_norm → mul`（45 次/步）| `ggml_layernorm_affine` | **已融合为 `RMS_NORM_MUL`**（`ggml-vulkan.cpp:17129`）|
+| `add(bias) → silu`（mel_mlp 等）| `ggml_add_act` | elementwise 链已由后端融合 |
+
+证据（perf log，单步）：
+
+```
+RMS_NORM(1024,5738,1,1): 45 x 200.938 us = 9042.24 us     <- 45 次而非 90 次
+```
+
+45 次而不是 90 次（rms_norm + mul 各算一次的话），且 log 里**没有任何 MUL 条目**
+→ mul 确实被吃进 rms_norm 内核了。同样，log 里也没有 ADD/SILU 条目 → elementwise
+链也已融合。
+
+而且这个融合内核本身已经接近带宽上限：单次 201 µs 处理
+`1024×5738×4 B` 的读 + 写 = 47 MB → **234 GB/s**（卡 448 GB/s，约 52%），
+没有多少余量。整步 45 次合计 9.0 ms，占 745 ms 的 1.2%。
+
+**另外补丁本身套不上**：它基于 llama.cpp 的 ggml 布局（`ggml/src/...`，且引用
+`ggml-vulkan-types.h` / `ggml-vulkan-push-constants.h` 这类我们 0.19.0 里不存在
+的拆分头文件）。`git apply --check` 在 `third_party/ggml` 下直接报一批
+`No such file or directory`。为一个零收益的优化去移植 327 KB 补丁不划算。
+
+> 仍要更正 M0 阶段的调研笔记：当时记「Supertonic 融合算子没有 Vulkan shader，
+> 不值得回移」——这条判断是错的，gsv.cpp 确实给它们补了 Vulkan shader 并在 CI
+> 里用 lavapipe 覆盖。否决它的真正理由是**我们的算子已被上游融合**，不是缺 shader。
+
+**唯一还可能有价值、但不属于本项的部分**：补丁里的 `conv_direct_1d`。
+我们的 Vocos 是 2.4 s（占整条流水线的 ~10%），gsv.cpp 报「per-conv direct conv
+让 vocoder 整体 -51%」。若以后要优化 Vocos，这是值得单独评估的线索。
 
 ### 不适用的一条
 
