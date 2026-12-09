@@ -44,16 +44,18 @@ python tools/export_svs.py --checkpoint <model.pt> --out models/svs-f16.bin --dt
 python tools/export_svs.py --checkpoint <model.pt> --out models/svs-q8.bin  --dtype q8
 ```
 
-然后合并 FFN 的 gate/up 权重（运行期需要 `mlp.gate_up_proj.weight`）：
+导出器已经直接输出合并后的 FFN 权重 `mlp.gate_up_proj.weight`
+（`{1024, 8192}`，由 `gate_proj` + `up_proj` 沿输出维拼接），所以**新导出的
+`.bin` 可以直接用**，FFN 只需一次 matmul + 一个 `ggml_swiglu` kernel。
+
+只有**旧的**（未合并的）`.bin` 需要补一步：
 
 ```powershell
-python tools/repack_svsw.py --gate-up models/svs-f16.bin models/svs-f16.gu.bin
+python tools/repack_svsw.py --gate-up models/old.bin models/old.gu.bin
 ```
 
-这一步把每层的 `gate_proj` + `up_proj`（各 `{1024, 4096}`）合成一个
-`gate_up_proj {1024, 8192}`，让 FFN 只需一次 matmul + 一个 `ggml_swiglu`
-kernel（否则是两次 matmul + `silu` + `mul` 三个 kernel）。张量数 587 → 565，
-总字节数不变。`tools/repack_svsw.py --list` 可以查看容器内容。
+`tools/repack_svsw.py --list` 可以查看容器内容。默认 `--dtype f16`，这是发布格式，
+也是后续导出 GGUF 用的唯一精度；`f32` 仅用于对拍排查。
 
 ### 对拍结果（Vulkan，对比 Python 参考）
 
