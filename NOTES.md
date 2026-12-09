@@ -618,7 +618,66 @@ RoPE，那条经验不适用。
 
 ---
 
-### DBCache 参数扫描（以及一个稳定性缺陷）
+### 精度预算：F16 推理到底损失了什么
+
+torch 参考实现推荐 F16 推理。为了回答"我们哪里精度吃亏"，把每处误差量化
+（对同一个 torch F32 参考）：
+
+### F16 权重 / F16 attention k-v 基本是免费的
+
+| 配置 | vel_cond | vel_uncond |
+|---|---|---|
+| F16 权重 + F16 k/v | 0.99999586 | 0.99999282 |
+| F16 权重 + F32 k/v | 0.99999587 | 0.99999281 |
+| F32 权重 + F32 k/v | 0.99999587 | 0.99999280 |
+| F32 权重 + F16 k/v | 0.99999589 | 0.99999286 |
+
+四种组合差异 **< 3e-8**，vocoder 也是（F32 权重下 `vocos_spec` 甚至略差）。
+**权重和 k/v 量化在余弦上完全免费**，所以"对齐 F16"不是精度妥协。
+
+### 唯一真正吃亏的地方：mel 滤波器组被存成了 F16
+
+`mel.mel_basis` 是 `{961, 128}` = 123k 元素，被导出器"2-D 且够大 → F16"的
+启发式规则命中。但它**只在 host 侧用**（mel 投影在 CPU 上跑，从不上 GPU），
+而且参考实现用的是 **F32 滤波器组** —— 存 F16 是纯误差、零收益。
+
+修法：导出器加 `HOST_F32 = {"mel.mel_basis"}` 白名单（代价 246 KB）。
+
+| 模型 | mel max_abs vs torch |
+|---|---|
+| F16（basis 也是 F16）| 1.597404e-04 |
+| F16 + 真实 F32 basis | **1.347065e-04** |
+| 全 F32 | 1.347065e-04 |
+
+即完全回到全 F32 水平。已导出模型可以用
+`tools/repack_svsw.py --replace "mel.mel_basis" models/svs-f32.guq.bin IN OUT`
+修（`--upcast` 不行：它只是把已经舍入过的 F16 值转宽，误差还在）。
+
+### 其余误差都不是 F16 造成的
+
+| 来源 | 1−cos | 相对 L2 | 性质 |
+|---|---|---|---|
+| DiT velocity | 4.1e-6 | 0.29% | kernel 求和顺序 vs torch，不可约 |
+| vocos spec | 2.6e-5 | 0.72% | conv/matmul 顺序 |
+| waveform | 7.6e-5 | 1.2% | 稠密 DFT iSTFT vs torch 的 FFT |
+| DBCache（32 步）| 5.8e-4 | 3.4% | **我们自己加的**，可调 |
+
+所以真正偏离参考的第一大项是 DBCache（比所有 F16 相关误差大两个数量级），
+其次是 vocoder 的数学路径。
+
+### 反过来说：我们其实比 torch F16 更严
+
+激活、norm、rope、采样器全程 F32，而 torch F16 推理会把残差流存成 half。
+所以如果验收标准是"对齐 torch F16 的输出"，我们应当稳稳在里面；想逐位对齐
+torch F16 则不可能（kernel 非确定性），任何实现都做不到。
+
+次要发现：`conditioning` 的 max_abs 在 F16 权重下是 1.53e-2，F32 权重下
+1.33e-2（好 13%），是唯一 F16 权重能测出 max_abs 差异的地方（余弦不变）。
+conditioning 每请求只算一次，若想要更高保真可以只把这几个权重存 F32。
+
+---
+
+## DBCache 参数扫描（以及一个稳定性缺陷）
 
 32 步配置下扫 `threshold × max_continuous_cached × max_accum × downsample`，
 质量以**无缓存 mel** 为参考（`--out-mel`，跳过 vocoder）。命中率是确定量，
