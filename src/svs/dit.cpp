@@ -1,4 +1,4 @@
-// SoulX-Singer SVS runtime -- DiT implementation.
+﻿// SoulX-Singer SVS runtime -- DiT implementation.
 //
 // CFG lane layout: both lanes are fused into ONE sequence of 2T tokens so a
 // single graph computes both branches.
@@ -194,7 +194,8 @@ struct GraphHandles {
     ggml_context * ctx = nullptr;
     ggml_gallocr_t alloc = nullptr;
     ggml_cgraph * graph = nullptr;
-    ggml_tensor * latent = nullptr;   // {128, L}     input
+    ggml_tensor * xin    = nullptr;   // {128, NF}    input: [ref|lat] (+ [0|lat])
+    ggml_tensor * latent = nullptr;   // {128, L}     input (unused, reserved)
     ggml_tensor * t      = nullptr;   // {1024}       input
     ggml_tensor * ref    = nullptr;   // {128, P}     input
     ggml_tensor * h_out  = nullptr;   // {1024, 2T}   (unused, reserved)
@@ -254,6 +255,7 @@ struct Dit::Impl {
     // run: it is a graph *leaf* input, and relying on it surviving from
     // prepare() proved fragile once a second graph was allocated.
     std::vector<float> ref_mel_host;
+    std::vector<float> xin_host;          // {128, NF} assembled on the host
     int64_t anchor_step = -1, prev_anchor_step = -1;
     bool    anchor_valid = false;
     int64_t continuous = 0;
@@ -288,6 +290,7 @@ struct Dit::Impl {
     // vector (bias terms survive SiLU). Compute it once.
     void compute_uncond_vec();
     GraphHandles build_graph(GraphMode mode, int64_t fn_blocks);
+    std::vector<float> make_xin(const std::vector<float> & latent) const;
     void reset_cache();
 };
 
@@ -386,29 +389,21 @@ GraphHandles Dit::Impl::build_graph(GraphMode mode, int64_t fn_blocks) {
     if (single_lane) rope_pos = ggml_view_1d(ctx, rope_pos_, T, 0);
 
     // ---- inputs ----
-    ggml_tensor * lat = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kMelDim, L);
+    // The mel sequence is assembled on the HOST and uploaded as one tensor.
+    // It used to be built in-graph from three leaves (ref, lat, and a
+    // scale(ref,0) zero prefix) glued with two ggml_concat calls; with two
+    // graphs allocated the lane-0 prefix of the full graph came out as
+    // unrelated constant data while the pos graph's was correct, so the ref
+    // leaf was evidently not surviving. Assembling on the host removes both
+    // the leaf-lifetime question and the two concat kernels.
+    const int64_t NF = single_lane ? T : N;
+    ggml_tensor * xin = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kMelDim, NF);
     ggml_tensor * tt  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, kHidden);
-    ggml_tensor * ref = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kMelDim, P);
-    ggml_set_input(lat);
+    ggml_set_input(xin);
     ggml_set_input(tt);
-    ggml_set_input(ref);
-    g.latent = lat;
+    g.xin    = xin;
     g.t      = tt;
-    g.ref    = ref;
-
-    // Lane 0 = [prompt | xt]. In Pos mode that is the whole sequence.
-    ggml_tensor * pos = ggml_concat(ctx, ref, lat, 1);                        // {128, T}
-    ggml_tensor * x   = pos;
-    if (!single_lane) {
-        // Lane 1 = [0 | xt], with the additive key mask removing its prefix keys.
-        // The zero prefix is derived from `ref` (always uploaded) rather than
-        // from a fresh ggml_new_tensor: that would be uninitialised arena
-        // memory, and 0 * NaN/Inf stays NaN/Inf.
-        ggml_tensor * zeros = ggml_scale(ctx, ref, 0.0f);                     // {128, P}, exact 0
-        ggml_tensor * neg   = ggml_concat(ctx, zeros, lat, 1);                // {128, T}
-        x = ggml_concat(ctx, pos, neg, 2);                                    // {128, T, 2}
-        x = ggml_cont(ctx, ggml_reshape_2d(ctx, x, kMelDim, N));              // {128, 2T}
-    }
+    ggml_tensor * x = xin;                                                    // {128, NF}
 
     // mel_mlp
     ggml_tensor * h = ggml_mul_mat(ctx, model.w.get("dit.mel_mlp.0.weight"), x);
@@ -638,10 +633,29 @@ void Dit::prepare(const std::vector<float> & cond, int64_t prompt_frames, int64_
         }
     }
 
-    // reference mel prefix is constant for the whole request
-    if (s.g_full.ref)   ggml_backend_tensor_set(s.g_full.ref,   ref_mel.data(), 0, ref_mel.size() * sizeof(float));
-    if (s.g_cached.ref) ggml_backend_tensor_set(s.g_cached.ref, ref_mel.data(), 0, ref_mel.size() * sizeof(float));
-    if (s.g_pos.ref)    ggml_backend_tensor_set(s.g_pos.ref,    ref_mel.data(), 0, ref_mel.size() * sizeof(float));
+    // The mel sequence is now a single host-assembled graph input:
+    //   lane 0 = [ref_mel | latent], lane 1 = [zeros | latent]
+    // stored lane-major as {kMelDim, 2T}. Pos mode uses only the first T
+    // columns. The reference prefix never changes, so it is written once here
+    // and only the latent halves are refreshed per step.
+    s.ref_mel_host = ref_mel;
+}
+
+// Assemble the {kMelDim, NF} mel input on the host. `latent` is {L, kMelDim}
+// row-major. The zero prefix of lane 1 is left untouched (the buffer is
+// zero-initialised and never written there).
+std::vector<float> Dit::Impl::make_xin(const std::vector<float> & latent) const {
+    const int64_t T = total, L = target_frames, P = prompt_frames;
+    std::vector<float> xb(static_cast<size_t>(2 * T) * kMelDim, 0.0f);
+    if (!ref_mel_host.empty())
+        std::memcpy(xb.data(), ref_mel_host.data(), ref_mel_host.size() * sizeof(float));
+    for (int64_t c = 0; c < L; ++c) {
+        std::memcpy(&xb[static_cast<size_t>(P + c) * kMelDim],
+                    &latent[static_cast<size_t>(c) * kMelDim], kMelDim * sizeof(float));
+        std::memcpy(&xb[static_cast<size_t>(T + P + c) * kMelDim],
+                    &latent[static_cast<size_t>(c) * kMelDim], kMelDim * sizeof(float));
+    }
+    return xb;
 }
 
 std::vector<float> Dit::velocity(const std::vector<float> & latent, float t, int lane) {
@@ -652,7 +666,8 @@ std::vector<float> Dit::velocity(const std::vector<float> & latent, float t, int
     if (!s.g_full.graph) throw std::runtime_error("svs: dit not prepared");
 
     const auto feats = timestep_features(t, kHidden);
-    ggml_backend_tensor_set(s.g_full.latent, latent.data(), 0, latent.size() * sizeof(float));
+    const auto xin = s.make_xin(latent);
+    ggml_backend_tensor_set(s.g_full.xin, xin.data(), 0, xin.size() * sizeof(float));
     ggml_backend_tensor_set(s.g_full.t, feats.data(), 0, feats.size() * sizeof(float));
     if (ggml_backend_graph_compute(s.backend, s.g_full.graph) != GGML_STATUS_SUCCESS)
         throw std::runtime_error("svs: dit velocity failed");
@@ -678,14 +693,6 @@ std::vector<float> Dit::sample(const std::vector<float> & noise, DitStats * stat
     const size_t span = static_cast<size_t>(2 * T) * static_cast<size_t>(kHidden);
     const int64_t last = s.opt.steps - 1;
 
-    // Re-upload the reference prefix: it is a graph leaf input and must not be
-    // assumed to have survived in the arena since prepare().
-    if (!s.ref_mel_host.empty()) {
-        const size_t rb = s.ref_mel_host.size() * sizeof(float);
-        if (s.g_full.ref)   ggml_backend_tensor_set(s.g_full.ref,   s.ref_mel_host.data(), 0, rb);
-        if (s.g_cached.ref) ggml_backend_tensor_set(s.g_cached.ref, s.ref_mel_host.data(), 0, rb);
-        if (s.g_pos.ref)    ggml_backend_tensor_set(s.g_pos.ref,    s.ref_mel_host.data(), 0, rb);
-    }
     std::vector<float> xt = noise;
     std::vector<float> pred(lane * 2);
     std::vector<float> rm_host(use_cache ? span : 0);
@@ -737,7 +744,8 @@ std::vector<float> Dit::sample(const std::vector<float> & noise, DitStats * stat
 
         if (!do_neg) {
             // ---- positive-only step: lane 0 through all layers, neg reused ----
-            ggml_backend_tensor_set(s.g_pos.latent, xt.data(), 0, xt.size() * sizeof(float));
+            const auto xin = s.make_xin(xt);
+            ggml_backend_tensor_set(s.g_pos.xin, xin.data(), 0, static_cast<size_t>(T) * kMelDim * sizeof(float));
             ggml_backend_tensor_set(s.g_pos.t, feats.data(), 0, feats.size() * sizeof(float));
             if (ggml_backend_graph_compute(s.backend, s.g_pos.graph) != GGML_STATUS_SUCCESS)
                 throw std::runtime_error("svs: dit pos step failed");
@@ -747,7 +755,8 @@ std::vector<float> Dit::sample(const std::vector<float> & noise, DitStats * stat
             if (std::getenv("SVS_CHECK_POS")) {
                 // Debug: the pos graph must reproduce lane 0 of the full graph.
                 std::vector<float> full(lane * 2);
-                ggml_backend_tensor_set(s.g_full.latent, xt.data(), 0, xt.size() * sizeof(float));
+                const auto xin = s.make_xin(xt);
+            ggml_backend_tensor_set(s.g_full.xin, xin.data(), 0, xin.size() * sizeof(float));
                 ggml_backend_tensor_set(s.g_full.t, feats.data(), 0, feats.size() * sizeof(float));
                 if (ggml_backend_graph_compute(s.backend, s.g_full.graph) == GGML_STATUS_SUCCESS)
                     ggml_backend_tensor_get(s.g_full.pred, full.data(), 0, full.size() * sizeof(float));
@@ -800,7 +809,8 @@ std::vector<float> Dit::sample(const std::vector<float> & noise, DitStats * stat
                     s.h_rm_comb[base + i] = s.h_rm[l][base + i] + k * s.h_rm_delta[l][base + i];
             }
             ggml_backend_tensor_set(s.rm_pred_buf, s.h_rm_comb.data(), 0, span * sizeof(float));
-            ggml_backend_tensor_set(s.g_cached.latent, xt.data(), 0, xt.size() * sizeof(float));
+            const auto xin = s.make_xin(xt);
+            ggml_backend_tensor_set(s.g_cached.xin, xin.data(), 0, xin.size() * sizeof(float));
             ggml_backend_tensor_set(s.g_cached.t, feats.data(), 0, feats.size() * sizeof(float));
             if (ggml_backend_graph_compute(s.backend, s.g_cached.graph) != GGML_STATUS_SUCCESS)
                 throw std::runtime_error("svs: dit cached step failed");
@@ -808,7 +818,8 @@ std::vector<float> Dit::sample(const std::vector<float> & noise, DitStats * stat
             ++s.continuous;
         } else {
             // ---- full step ----
-            ggml_backend_tensor_set(s.g_full.latent, xt.data(), 0, xt.size() * sizeof(float));
+            const auto xin = s.make_xin(xt);
+            ggml_backend_tensor_set(s.g_full.xin, xin.data(), 0, xin.size() * sizeof(float));
             ggml_backend_tensor_set(s.g_full.t, feats.data(), 0, feats.size() * sizeof(float));
             if (ggml_backend_graph_compute(s.backend, s.g_full.graph) != GGML_STATUS_SUCCESS)
                 throw std::runtime_error("svs: dit full step failed");
@@ -919,6 +930,10 @@ std::vector<float> Dit::sample(const std::vector<float> & noise, DitStats * stat
 }
 
 } // namespace svs
+
+
+
+
 
 
 
