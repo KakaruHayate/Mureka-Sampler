@@ -51,13 +51,24 @@ std::vector<float> timestep_features(float t, int width) {
 // scale vectors come from a single GEMM per step (see build_modulation_bank).
 ggml_tensor * adaptive_rms(ggml_context * ctx, ggml_tensor * x, ggml_tensor * scale) {
     ggml_tensor * n = ggml_rms_norm(ctx, x, kNormEps);
-    return ggml_mul(ctx, n, ggml_repeat(ctx, scale, n));
+    // ggml_mul already broadcasts a {kHidden, 1} operand (it asserts
+    // ggml_can_repeat(b, a)), so the ggml_repeat that used to sit here was pure
+    // overhead: it MATERIALISED a {kHidden, 2T} copy of a 1024-vector on every
+    // layer (REPEAT measured 11 ms per full step) and, worse, broke the
+    // RMS_NORM + MUL fusion in the Vulkan backend, which only matches when the
+    // two ops are adjacent. Dropping it fuses the scale into the rms_norm
+    // kernel and removes the repeat entirely.
+    return ggml_mul(ctx, n, scale);
 }
 
 ggml_tensor * swiglu_ffn(ggml_context * ctx, ggml_tensor * x, const Model & m, const std::string & lp) {
     ggml_tensor * gate = ggml_mul_mat(ctx, m.w.get(lp + "mlp.gate_proj.weight"), x);
     ggml_tensor * up   = ggml_mul_mat(ctx, m.w.get(lp + "mlp.up_proj.weight"),   x);
-    ggml_tensor * h    = ggml_mul(ctx, ggml_silu(ctx, gate), up);
+    // ggml_swiglu_split fuses silu(gate) * up into ONE Vulkan GLU kernel
+    // (GGML_OP_GLU, swiglu.comp computes a/(1+exp(-a))*b). The old
+    // ggml_mul(ggml_silu(gate), up) cost two kernels and streamed an extra
+    // {4096, 2T} intermediate; SILU alone measured 20.9 ms per full step.
+    ggml_tensor * h    = ggml_swiglu_split(ctx, gate, up);
     return ggml_mul_mat(ctx, m.w.get(lp + "mlp.down_proj.weight"), h);
 }
 
@@ -451,7 +462,11 @@ GraphHandles Dit::Impl::build_graph(GraphMode mode, int64_t fn_blocks) {
 
     const auto scale_at = [&](int64_t block) {
         ggml_tensor * v = ggml_view_2d(ctx, bank, kHidden, 1, bank->nb[1], block * bank->nb[1]);
-        return ggml_cont(ctx, v);                                             // {1024, 1}
+        // 1-D {kHidden}, matching the shape llama.cpp uses for its RMSNorm
+        // weight. The Vulkan RMS_NORM+MUL fusion only accepts the adjacency and
+        // shapes of that pattern, and with a {kHidden, 1} operand it silently
+        // declined, leaving the scale as a separate MUL kernel (9.6 ms/step).
+        return ggml_reshape_1d(ctx, ggml_cont(ctx, v), kHidden);               // {1024}
     };
 
     // Only the cached graph stops early; Full and Pos both run every layer.
@@ -478,7 +493,7 @@ GraphHandles Dit::Impl::build_graph(GraphMode mode, int64_t fn_blocks) {
     }
     ggml_tensor * fscale = ggml_mul_mat(ctx, model.w.get("dit.norm.to_weight.weight"), te);
     fscale = ggml_add(ctx, fscale, ggml_reshape_2d(ctx, model.w.get("dit.norm.to_weight.bias"), kHidden, 1));
-    ggml_tensor * o = adaptive_rms(ctx, h, fscale);
+    ggml_tensor * o = adaptive_rms(ctx, h, ggml_reshape_1d(ctx, fscale, kHidden));
     o = ggml_mul_mat(ctx, model.w.get("dit.mel_out_mlp.0.weight"), o);
     o = ggml_add(ctx, o, model.w.get("dit.mel_out_mlp.0.bias"));
     o = ggml_silu(ctx, o);
