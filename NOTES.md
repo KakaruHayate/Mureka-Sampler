@@ -196,6 +196,87 @@ cosine 从 0.99993 掉到 0.99945。这是**可测**的下降（不是噪声）�
 
 ---
 
+## 基线用例（项目规定）
+
+**基准用例要求 `prompt_frames == target_frames`。** 用
+`tools/make_equal_length_case.py` 从现有数据构造：把 target 元数据截断到与
+prompt 相同的帧数（保持 prompt / target 内容不同），并同步截断
+duration / phoneme / note_pitch / note_type / f0，最后按
+`frames = int(sum(duration) * sr / hop)` 精确对齐。
+
+现有等长用例在 `build/eq`：prompt 321 帧、target 321 帧（T=642，L=321）。
+
+```powershell
+python tools/make_equal_length_case.py `
+  --prompt build/ref2/prompt_meta.json `
+  --target build/ref2/target_meta.json `
+  --out    build/eq/target_meta.json
+python tools/ref_svs.py --checkpoint <model.pt> `
+  --phoneset build/eq/phone_set.json --prompt-meta build/eq/prompt_meta.json `
+  --target-meta build/eq/target_meta.json --prompt-wav build/eq/prompt_24k.wav `
+  --out-dir build/eq --stage all --steps 32 --cfg 3 --vel-steps 32
+```
+
+### 该用例上的对拍值与含义（F16 权重，Vulkan）
+
+| 指标 | 值 |
+|---|---|
+| reference_mel | 1.00000000 |
+| conditioning | 0.99999962 |
+| vel_cond / vel_uncond | 0.99999804 / 0.99999845 |
+| 单步 latent（cpp.xt0 vs ref xt_1） | 0.999999（max 1.2e-3）|
+| 32 步 mel | 0.595 |
+
+**32 步 mel 对不上不是 bug。** 逐 step 追踪：
+
+```
+step 0: 1.000000   max 1.2e-3
+step 1: 0.999626   max 1.5e-1
+step 2: 0.998755
+step 5: 0.992007
+step 8: 0.973676
+step16: 0.854733
+step25: 0.706749
+```
+
+误差按约 1.35×/步 几何增长。单步 velocity 的 max_abs（约 1.5e-2）在 32 步里
+被放大 ~1.6e4 倍，任何与参考实现不逐位一致的代码都会这样。**所以跨语言对拍
+只能用**：单步 velocity、前 2–4 步的 latent、以及 conditioning/mel 前端；
+长跑的稳定性用「同实现不同配置 A/B」来评估，不要用与 Python 的 cosine。
+
+（同理，`--steps 2` 的 post-sample 对比也没有意义：参考自身 step0→step1 的
+cosine 只有 0.344，h=0.5 的 Euler 步本身就是发散的。）
+
+---
+
+## 性能剖析（Vulkan，F16 权重，T=2869，4 步累计）
+
+`GGML_VK_PERF_LOGGER=1` 的输出，按耗时排序：
+
+| 算子 | 调用 | 累计 µs | 占比 | 吞吐 |
+|---|---|---|---|---|
+| FLASH_ATTN_EXT | 22 | 513014 | **47.5%** | 5783 GFLOPS |
+| MUL_MAT (4096x5738x1024) | 45 | 186552 | 17.3% | 11605 GFLOPS |
+| MUL_MAT (1024x5738x4096) | 23 | 108891 | 10.1% | 10166 GFLOPS |
+| MUL_MAT (1024x5738x1024) | 88 | 102215 | 9.5% | 10355 GFLOPS |
+| ROPE | 44 | 28416 | 2.6% | — |
+| MUL_MAT (128x5738x4096) | 1 | 9754 | 0.9% | 617 GFLOPS |
+| RMS_NORM | 45 | 7949 | 0.7% | — |
+| MUL_MAT (45056x1x1024) | 1 | 5208 | 0.5% | — |
+| 合计 | | 1.080e6 | | |
+
+**两个结论：**
+
+1. matmul 已经跑在 10–11 TFLOPS，日志里类型全是 `f16`。也就是说 **Vulkan 后端
+   已经在把 F32 激活自动转 F16 再进 matmul**
+   （`ggml-vulkan.cpp:9163`：`coopmat2 && src1->type==GGML_TYPE_F32` 即判为
+   `y_non_contig` 并转换）。因此「显式 F16 激活」对 matmul 没有额外收益，
+   能影响的只有 rope / norm / 残差流，合计约 3%。
+2. 真正的瓶颈是 **flash attention（47.5%）**，且它只有 5783 GFLOPS，
+   不到 matmul 的一半——这是 M3 的首要目标。
+
+---
+
 ## 图优化缺口（用户关注点）
 
 ### 缺口 ①：`cond_mlp` 每步重算

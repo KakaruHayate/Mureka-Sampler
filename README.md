@@ -110,15 +110,25 @@ DBCache 默认关闭：
 
 ## 参考实现与对拍
 
+**基准用例规定：`prompt_frames == target_frames`。** 用
+`tools/make_equal_length_case.py` 把 target 截断到与 prompt 相同帧数
+（保持内容不同）。现有等长用例在 `build/eq`（321 / 321 帧）。
+
 `tools/ref_svs.py` 只用 torch/numpy 复现上游推理路径，逐阶段导出张量用于对拍。
 它刻意不依赖 transformers / diffusers。
 
 ```powershell
-python tools/ref_svs.py --stage denoise --steps 2 --out-dir build/ref2 ...
-build/svs/svs_cli.exe ... --stage denoise --ref-dir build/ref2 --steps 2
+python tools/ref_svs.py --stage all --steps 32 --cfg 3 --vel-steps 32 ...
+build/svs/svs_cli.exe ... --ref-dir build/eq --steps 32 --cfg 3
 ```
 
-注意 `--stage velocity` 的 `t = 0.5 / steps`，必须与生成参考时的 `--vel-steps` 一致。
+**对拍方法很重要**：32 步的 mel 无法跨语言对上，因为该 ODE 在 32 步里会把单步
+误差放大约 1.6e4 倍（实测按 1.35×/步 几何增长）。有意义的锚点是单步 velocity、
+前 2–4 步的 latent、以及 conditioning/mel 前端；长跑稳定性用同实现不同配置
+A/B 评估。
+
+另外 `--stage velocity` 的 `t = 0.5 / steps`，必须与生成参考时的 `--vel-steps`
+一致。
 
 ## 已知问题
 
