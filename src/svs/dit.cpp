@@ -1,4 +1,4 @@
-﻿// SoulX-Singer SVS runtime -- DiT implementation.
+// SoulX-Singer SVS runtime -- DiT implementation.
 //
 // CFG lane layout: both lanes are fused into ONE sequence of 2T tokens so a
 // single graph computes both branches.
@@ -201,6 +201,10 @@ struct GraphHandles {
     ggml_tensor * rm_out = nullptr;   // {1024, 2T}   output (Full): Mn residual
     ggml_tensor * pred   = nullptr;   // {128, L, 2}  output (Full/Cached)
     ggml_tensor * h0     = nullptr;   // {1024, 2T}   embed output
+    ggml_tensor * dbg_x     = nullptr; // {128, NF}    SVS_CHECK_POS probe
+    ggml_tensor * dbg_embed = nullptr; // {1024, NF}   SVS_CHECK_POS probe
+    ggml_tensor * dbg_c     = nullptr; // {1024, NF}   SVS_CHECK_POS probe
+    ggml_tensor * dbg_l0    = nullptr; // {1024, NF}   SVS_CHECK_POS probe
 };
 
 struct Dit::Impl {
@@ -246,6 +250,10 @@ struct Dit::Impl {
     ggml_tensor * rm_pred_buf = nullptr;  // {1024, 2T} TaylorSeer residual, uploaded on a hit
     std::vector<float> h_rm[2], h_rm_prev[2], h_rm_delta[2];
     std::vector<float> h_rm_comb;         // {1024*2T} lane-stacked residual for a hit
+    // Host copy of the reference mel prefix. Uploaded before every sample()
+    // run: it is a graph *leaf* input, and relying on it surviving from
+    // prepare() proved fragile once a second graph was allocated.
+    std::vector<float> ref_mel_host;
     int64_t anchor_step = -1, prev_anchor_step = -1;
     bool    anchor_valid = false;
     int64_t continuous = 0;
@@ -422,6 +430,14 @@ GraphHandles Dit::Impl::build_graph(GraphMode mode, int64_t fn_blocks) {
     }
     h = ggml_add(ctx, h, c);
     ggml_tensor * h_embed = h;
+    // SVS_CHECK_POS probes: bisect the Pos graph against lane 0 of Full.
+    const bool dbg_probe = std::getenv("SVS_CHECK_POS") != nullptr;
+    if (dbg_probe) {
+        g.dbg_x     = ggml_cont(ctx, ggml_reshape_2d(ctx, x, kMelDim, single_lane ? T : N));
+        g.dbg_c     = ggml_cont(ctx, ggml_reshape_2d(ctx, c, kHidden, single_lane ? T : N));
+        g.dbg_embed = ggml_cont(ctx, h);
+        ggml_set_output(g.dbg_x); ggml_set_output(g.dbg_c); ggml_set_output(g.dbg_embed);
+    }
 
     // timestep embedding (depends on t, recomputed every step)
     ggml_tensor * dt = ggml_reshape_2d(ctx, tt, kHidden, 1);
@@ -453,6 +469,7 @@ GraphHandles Dit::Impl::build_graph(GraphMode mode, int64_t fn_blocks) {
                                   opt.explicit_attn, opt.fused_attn));
         ggml_tensor * n2 = adaptive_rms(ctx, h, scale_at(2 * li + 1));
         h = ggml_add(ctx, h, swiglu_ffn(ctx, n2, model, lp));
+        if (dbg_probe && li == 0) { g.dbg_l0 = ggml_cont(ctx, h); ggml_set_output(g.dbg_l0); }
         if (li + 1 == fn_blocks) hf = h;
     }
     if (!hf) hf = h;   // fn_blocks == kLayers
@@ -499,6 +516,12 @@ GraphHandles Dit::Impl::build_graph(GraphMode mode, int64_t fn_blocks) {
         ggml_build_forward_expand(g.graph, g.rm_out);
     }
 
+    if (dbg_probe) {
+        ggml_build_forward_expand(g.graph, g.dbg_x);
+        ggml_build_forward_expand(g.graph, g.dbg_c);
+        ggml_build_forward_expand(g.graph, g.dbg_embed);
+        ggml_build_forward_expand(g.graph, g.dbg_l0);
+    }
     g.alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
     if (!g.alloc || !ggml_gallocr_alloc_graph(g.alloc, g.graph))
         throw std::runtime_error("svs: dit graph alloc failed");
@@ -577,6 +600,7 @@ void Dit::prepare(const std::vector<float> & cond, int64_t prompt_frames, int64_
         }
     }
 
+    s.ref_mel_host = ref_mel;
     s.compute_cond_proj(cond);
     s.compute_uncond_vec();
     s.reset_cache();
@@ -617,6 +641,7 @@ void Dit::prepare(const std::vector<float> & cond, int64_t prompt_frames, int64_
     // reference mel prefix is constant for the whole request
     if (s.g_full.ref)   ggml_backend_tensor_set(s.g_full.ref,   ref_mel.data(), 0, ref_mel.size() * sizeof(float));
     if (s.g_cached.ref) ggml_backend_tensor_set(s.g_cached.ref, ref_mel.data(), 0, ref_mel.size() * sizeof(float));
+    if (s.g_pos.ref)    ggml_backend_tensor_set(s.g_pos.ref,    ref_mel.data(), 0, ref_mel.size() * sizeof(float));
 }
 
 std::vector<float> Dit::velocity(const std::vector<float> & latent, float t, int lane) {
@@ -653,6 +678,14 @@ std::vector<float> Dit::sample(const std::vector<float> & noise, DitStats * stat
     const size_t span = static_cast<size_t>(2 * T) * static_cast<size_t>(kHidden);
     const int64_t last = s.opt.steps - 1;
 
+    // Re-upload the reference prefix: it is a graph leaf input and must not be
+    // assumed to have survived in the arena since prepare().
+    if (!s.ref_mel_host.empty()) {
+        const size_t rb = s.ref_mel_host.size() * sizeof(float);
+        if (s.g_full.ref)   ggml_backend_tensor_set(s.g_full.ref,   s.ref_mel_host.data(), 0, rb);
+        if (s.g_cached.ref) ggml_backend_tensor_set(s.g_cached.ref, s.ref_mel_host.data(), 0, rb);
+        if (s.g_pos.ref)    ggml_backend_tensor_set(s.g_pos.ref,    s.ref_mel_host.data(), 0, rb);
+    }
     std::vector<float> xt = noise;
     std::vector<float> pred(lane * 2);
     std::vector<float> rm_host(use_cache ? span : 0);
@@ -718,13 +751,42 @@ std::vector<float> Dit::sample(const std::vector<float> & noise, DitStats * stat
                 ggml_backend_tensor_set(s.g_full.t, feats.data(), 0, feats.size() * sizeof(float));
                 if (ggml_backend_graph_compute(s.backend, s.g_full.graph) == GGML_STATUS_SUCCESS)
                     ggml_backend_tensor_get(s.g_full.pred, full.data(), 0, full.size() * sizeof(float));
-                double mx = 0, den = 0;
-                for (size_t i = 0; i < lane; ++i) {
-                    mx = std::max(mx, static_cast<double>(std::fabs(full[i] - pred[i])));
-                    den += std::fabs(full[i]);
-                }
-                std::fprintf(stderr, "[check-pos] step=%lld max|lane0 diff|=%.3e relL1=%.3e\n",
-                             (long long) step, mx, mx * static_cast<double>(lane) / std::max(den, 1e-12));
+
+                const size_t nprobe = static_cast<size_t>(T) * kHidden;
+                std::vector<float> e_full(nprobe), e_pos(nprobe);
+                std::vector<float> l_full(nprobe), l_pos(nprobe);
+                ggml_backend_tensor_get(s.g_full.dbg_embed, e_full.data(), 0, nprobe * sizeof(float));
+                ggml_backend_tensor_get(s.g_pos.dbg_embed, e_pos.data(), 0, nprobe * sizeof(float));
+                ggml_backend_tensor_get(s.g_full.dbg_l0, l_full.data(), 0, nprobe * sizeof(float));
+                ggml_backend_tensor_get(s.g_pos.dbg_l0, l_pos.data(), 0, nprobe * sizeof(float));
+                const auto cmp = [](const std::vector<float> & a, const std::vector<float> & b) {
+                    double mx = 0, den = 0;
+                    for (size_t i = 0; i < a.size(); ++i) {
+                        mx = std::max(mx, static_cast<double>(std::fabs(a[i] - b[i])));
+                        den += std::fabs(a[i]);
+                    }
+                    return std::pair<double, double>{mx, den > 0 ? mx * double(a.size()) / den : 0.0};
+                };
+                auto ce = cmp(e_full, e_pos);
+                auto cl = cmp(l_full, l_pos);
+                std::vector<float> xf(static_cast<size_t>(T) * kMelDim), xp(xf.size());
+                std::vector<float> cf(nprobe), cp(nprobe);
+                ggml_backend_tensor_get(s.g_full.dbg_x, xf.data(), 0, xf.size() * sizeof(float));
+                ggml_backend_tensor_get(s.g_pos.dbg_x,  xp.data(), 0, xp.size() * sizeof(float));
+                ggml_backend_tensor_get(s.g_full.dbg_c, cf.data(), 0, cf.size() * sizeof(float));
+                ggml_backend_tensor_get(s.g_pos.dbg_c,  cp.data(), 0, cp.size() * sizeof(float));
+                auto cx = cmp(xf, xp);
+                auto cc = cmp(cf, cp);
+                size_t amax = 0;
+                for (size_t i = 0; i < xf.size(); ++i)
+                    if (std::fabs(xf[i] - xp[i]) > std::fabs(xf[amax] - xp[amax])) amax = i;
+                std::fprintf(stderr,
+                    "[check-pos] step=%lld x=%.3e c=%.3e embed=%.3e layer0=%.3e\n"
+                    "    x[0..3] full=%.4f,%.4f pos=%.4f,%.4f | xt[0..3]=%.4f,%.4f lat=P.. full=%.4f pos=%.4f\n",
+                    (long long) step, cx.first, cc.first, ce.first, cl.first,
+                    xf[0], xf[1], xp[0], xp[1],
+                    xt[0], xt[1],
+                    xf[static_cast<size_t>(s.prompt_frames) * kMelDim], xp[static_cast<size_t>(s.prompt_frames) * kMelDim]);
                 std::memcpy(pred.data() + lane, full.data() + lane, lane * sizeof(float));
             }
         } else if (use_cache && allow) {
@@ -857,6 +919,11 @@ std::vector<float> Dit::sample(const std::vector<float> & noise, DitStats * stat
 }
 
 } // namespace svs
+
+
+
+
+
 
 
 
