@@ -1,4 +1,4 @@
-﻿// SoulX-Singer SVS runtime -- CLI.
+// SoulX-Singer SVS runtime -- CLI.
 //
 //   svs_cli --model svs-f32.bin --phoneset phone_set.json \
 //           --prompt-meta ref.json --target-meta tgt.json --prompt-wav ref24k.wav \
@@ -169,6 +169,17 @@ int main(int argc, char ** argv) {
         const float   cfg            = std::stof(arg(argc, argv, "--cfg", "3"));
         const int     shift          = std::stoi(arg(argc, argv, "--shift", "0"));
         const std::string noise_path = arg(argc, argv, "--noise", "");
+
+        // ggml-vulkan is patched (see third_party/ggml: get_fa_tuning_params)
+        // so that the coopmat2 FLASH-ATTENTION kernel is not used on Turing,
+        // where it is non-deterministic. coopmat2 matmuls stay enabled because
+        // that is where the ~2.6x speedup comes from. This flag is an escape
+        // hatch that disables coopmat2 entirely (slow but maximally
+        // conservative). ggml reads it at backend init.
+        if (has_flag(argc, argv, "--no-coopmat2")) {
+            _putenv_s("GGML_VK_DISABLE_COOPMAT2", "1");
+            std::printf("[svs] coopmat2 disabled entirely (slow fallback)\n");
+        }
 
         ggml_backend_t backend = ggml_backend_init_by_name(backend_nm.c_str(), nullptr);
         if (!backend) {

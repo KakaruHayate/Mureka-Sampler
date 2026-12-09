@@ -228,18 +228,55 @@ TaylorSeer 一阶：`rm_pred(lane l) = rm_anchor[l] + k * rm_delta[l]`，
 
 ## 已知问题
 
-### 1. flash attention 在 Vulkan 上不确定
-同一条命令跑两次（8 步）：
-- flash：cosine **0.99882215**，max 1.04
-- 显式 attention：cosine **0.99997318**，max 0.082
+### 1. coopmat2 在 Turing 上非确定（已定位，无廉价修复）
 
-所以运行间波动的来源是 `ggml_flash_attn_ext`（怀疑 split-K 归约顺序）。
-32 步整条流水线的波形 cosine 只有 **0.748** —— 这是当前最大的质量隐患，
-优先级高于缓存调参。
+**现象**：同一条命令重复运行，结果不逐位一致。
 
-可用 `--explicit-attn` 规避（但 2.1 GB arena 会导致缓存模式 OOM，因为要
-两张图）。
+**排查过程**（8 步 denoise，每组跑 3 次）：
+
+| 环境变量 | run1 vs run2 | 逐位一致 |
+|---|---|---|
+| 无（默认） | 0.99997765 | 否 |
+| `GGML_VK_DISABLE_COOPMAT2=1` | **1.00000000** | **是** |
+| `GGML_VK_DISABLE_ASYNC=1` | 0.99997115 | 否 |
+| `GGML_VK_SERIALIZE_SUBMISSIONS=1` | 0.99996799 | 否 |
+| `GGML_VK_DISABLE_FUSION=1` | 0.99997026 | 否 |
+
+→ 唯一变量是 `coopmat2`。与 async 提交、命令缓冲串行化、算子融合都无关。
+
+**已排除的两个细分方向**：
+
+1. *不是 split-K*。FA 的 `split_k` 只在 workgroup 数不足以填满 GPU 时才启用；
+   本项目 `gqa_ratio=1` 且 `Tr=5738`，`total_wgs_no_split` 远大于
+   `shader_core_count*2`，所以 `split_k=1`，reduce kernel 根本不参与。
+2. *不只是 FA 的 cm2 kernel*。补丁把 Turing 上的 `FA_COOPMAT2` 强制降到
+   `FA_SCALAR`（照抄上游对 `FA_COOPMAT1` 的既有 workaround），补丁确实生效
+   （每步 88 次调用），但：
+   - 仍然不逐位一致（0.99997288）
+   - 代价是 **99 s vs 25–30 s**（FA_SCALAR 极慢）
+
+   说明 **coopmat2 的 matmul 本身**在 Turing 上就不确定，FA cm2 只是把偏差
+   放大了。该补丁已回退，submodule 保持纯净。
+
+**取舍**（RTX 2070，32 步，T=2869 / L=2548）：
+
+| 模式 | 耗时 | 确定性 | vel_cond | waveform |
+|---|---|---|---|---|
+| 默认（coopmat2 开） | 25–31 s | 否（~1e-4 相对） | 0.99999572 | 0.99992666 |
+| `--no-coopmat2` | 73 s（2.4–3.0×慢） | **逐位一致** | 0.99999965 | 0.99998179 |
+
+**默认保留 coopmat2**（速度优先），`--no-coopmat2` 作为可复现性/对照用的
+逃生通道。注意关闭后精度反而略好，说明 cm2 路径在 Turing 上不只是不确定，
+精度也略差。
+
+如果将来要根治，需要拿到 `flash_attn_cm2.comp` / `mul_mm_cm2.comp` 在
+Turing 上的具体行为（怀疑 `coopMatLoadTensorNV` 的 tile 尾部处理依赖未定义
+顺序），属于 upstream 问题。
 
 ### 2. 图形尺寸依赖 T
 图在 `prepare()` 里按 `total = prompt + target` 帧数构建，换长度需要重建
 （会自动处理，但会有一次构建开销）。
+
+### 3. `--explicit-attn` 与缓存模式不兼容（显存）
+显式 attention 单图 arena 2.1 GB，缓存模式要两张图，8 GB 卡上会 OOM。
+
