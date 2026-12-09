@@ -1,4 +1,4 @@
-﻿// SoulX-Singer SVS runtime -- DiT implementation.
+// SoulX-Singer SVS runtime -- DiT implementation.
 //
 // CFG lane layout: both lanes are fused into ONE sequence of 2T tokens so a
 // single graph computes both branches.
@@ -74,7 +74,8 @@ ggml_tensor * swiglu_ffn(ggml_context * ctx, ggml_tensor * x, const Model & m, c
 // score tensor, but is kept as a debugging reference.
 ggml_tensor * self_attn(ggml_context * ctx, ggml_tensor * x, ggml_tensor * kq_mask,
                         ggml_tensor * rope_pos, const Model & m, const std::string & lp,
-                        int64_t n_lane, bool explicit_attn, bool fused_attn) {
+                        int64_t n_lane, int64_t n_prompt, int64_t n_target,
+                        bool explicit_attn, bool fused_attn) {
     const int64_t n_total = 2 * n_lane;
 
     ggml_tensor * q = ggml_mul_mat(ctx, m.w.get(lp + "self_attn.q_proj.weight"), x);
@@ -121,26 +122,43 @@ ggml_tensor * self_attn(ggml_context * ctx, ggml_tensor * x, ggml_tensor * kq_ma
         return ggml_mul_mat(ctx, m.w.get(lp + "self_attn.o_proj.weight"), kqv);
     }
 
-    // Split the fused sequence into a batch of 2 (lane-major, so a plain
-    // reshape is the correct split).
-    //   flash layout: q/k/v {hd, n_lane, heads, 2}, mask {n_lane, n_lane, 1, 2},
-    //                 out {hd, heads, n_lane, 2}
-    ggml_tensor * q4 = ggml_reshape_4d(ctx, q, kHeadDim, kHeads, n_lane, 2);
-    ggml_tensor * k4 = ggml_reshape_4d(ctx, k, kHeadDim, kHeads, n_lane, 2);
-    ggml_tensor * v4 = ggml_reshape_4d(ctx, v, kHeadDim, kHeads, n_lane, 2);
+    // Default path: two maskless flash-attention calls.
+    //
+    //   lane 0 (cond)   : tokens [0, T)        -- [prompt | xt], all keys visible
+    //   lane 1 (uncond) : tokens [T+P, 2T)     -- only the target region. The
+    //                     reference's uncond branch is DiT(xt) with NO prefix at
+    //                     all, so its prefix hidden states existed only to be
+    //                     masked out. Dropping them removes the mask entirely
+    //                     and cuts attention FLOPs from 2*T^2 to T^2 + L^2.
+    //
+    // Both calls pass mask == nullptr: without a mask the kernel does not load
+    // or apply one, and no {2T,2T} (or {T,T,2}) mask tensor is needed at all.
+    const auto attn_one = [&](int64_t off, int64_t n) {
+        const auto slice = [&](ggml_tensor * t) {
+            // {hd, heads, n, 1} window over the fused sequence at `off`
+            return ggml_view_4d(ctx, t, kHeadDim, kHeads, n, 1,
+                                t->nb[1], t->nb[2], t->nb[3],
+                                static_cast<size_t>(off) * t->nb[2]);
+        };
+        ggml_tensor * q3 = ggml_cont(ctx, ggml_permute(ctx, slice(q), 0, 2, 1, 3)); // {hd, n, heads, 1}
+        ggml_tensor * k3 = ggml_cont(ctx, ggml_permute(ctx, slice(k), 0, 2, 1, 3));
+        ggml_tensor * v3 = ggml_cont(ctx, ggml_permute(ctx, slice(v), 0, 2, 1, 3));
+        ggml_tensor * fa = ggml_flash_attn_ext(ctx, q3, k3, v3, nullptr,
+                                               1.0f / std::sqrt(static_cast<float>(kHeadDim)), 0.0f, 0.0f);
+        // {hd, heads, n, 1}: (hd, heads) are adjacent, so this flattens to kHidden
+        return ggml_cont_2d(ctx, ggml_cont(ctx, fa), kHidden, n);              // {kHidden, n}
+    };
 
-    ggml_tensor * q3 = ggml_cont(ctx, ggml_permute(ctx, q4, 0, 2, 1, 3));       // {hd, n_lane, heads, 2}
-    ggml_tensor * k3 = ggml_cont(ctx, ggml_permute(ctx, k4, 0, 2, 1, 3));
-    ggml_tensor * v3 = ggml_cont(ctx, ggml_permute(ctx, v4, 0, 2, 1, 3));
+    ggml_tensor * o0 = attn_one(0, n_lane);                 // {kHidden, T}
+    ggml_tensor * o1 = attn_one(n_lane + n_prompt, n_target); // {kHidden, L}
 
-    // ggml_flash_attn_ext returns {v->ne[0], q->ne[2], q->ne[1], q->ne[3]}
-    //   = {hd, heads, n_lane, 2}. That is already the layout we want: the
-    // (hd, heads) axes are adjacent, so flattening them gives kHidden.
-    ggml_tensor * fa = ggml_flash_attn_ext(ctx, q3, k3, v3, kq_mask,
-                                           1.0f / std::sqrt(static_cast<float>(kHeadDim)), 0.0f, 0.0f);
-    ggml_tensor * kqv = ggml_cont(ctx, ggml_reshape_3d(ctx, fa, kHidden, n_lane, 2));  // {kHidden, n_lane, 2}
-    kqv = ggml_mul_mat(ctx, m.w.get(lp + "self_attn.o_proj.weight"), kqv);      // {kHidden, n_lane, 2}
-    return ggml_reshape_2d(ctx, kqv, kHidden, n_total);
+    // Rebuild {kHidden, 2T}: lane 0, then zeros standing in for lane 1's
+    // (unused) prefix region, then lane 1's target region. The zeros are
+    // scaled from o0 so they come from initialised data (0 * garbage is not 0).
+    ggml_tensor * zp = ggml_scale(ctx, ggml_view_2d(ctx, o0, kHidden, n_prompt, o0->nb[1], 0), 0.0f);
+    ggml_tensor * cat = n_prompt > 0 ? ggml_concat(ctx, o0, zp, 1) : o0;       // {kHidden, T}
+    cat = ggml_concat(ctx, cat, o1, 1);                                        // {kHidden, 2T}
+    return ggml_mul_mat(ctx, m.w.get(lp + "self_attn.o_proj.weight"), cat);
 }
 
 
@@ -399,7 +417,8 @@ GraphHandles Dit::Impl::build_graph(GraphMode mode, int64_t fn_blocks) {
     for (int64_t li = 0; li < end_layer; ++li) {
         const std::string lp = "dit.layers." + std::to_string(li) + ".";
         ggml_tensor * n  = adaptive_rms(ctx, h, scale_at(2 * li));
-        h = ggml_add(ctx, h, self_attn(ctx, n, kq_mask, rope_pos, model, lp, T, opt.explicit_attn, opt.fused_attn));
+        h = ggml_add(ctx, h, self_attn(ctx, n, kq_mask, rope_pos, model, lp, T, P, L,
+                                  opt.explicit_attn, opt.fused_attn));
         ggml_tensor * n2 = adaptive_rms(ctx, h, scale_at(2 * li + 1));
         h = ggml_add(ctx, h, swiglu_ffn(ctx, n2, model, lp));
         if (li + 1 == fn_blocks) hf = h;
@@ -475,16 +494,12 @@ void Dit::prepare(const std::vector<float> & cond, int64_t prompt_frames, int64_
         s.cond_proj = ggml_new_tensor_2d(s.ctx_io, GGML_TYPE_F32, kHidden, T);
         s.uncond_vec = ggml_new_tensor_1d(s.ctx_io, GGML_TYPE_F32, kHidden);
         s.rope_pos_ = ggml_new_tensor_1d(s.ctx_io, GGML_TYPE_I32, N);
-        // Mask shape depends on the attention path:
-        //   batched (default): one plane per CFG lane, {T, T, 1, 2}. Cross-lane
-        //              attention is structurally impossible with batch=2, so
-        //              lane 0 needs no masking at all and lane 1 only has to
-        //              hide its prefix columns.
-        //   explicit / fused  : one fused {2T, 2T} plane (reference paths).
+        // The default path runs two maskless flash-attention calls, so no mask
+        // tensor exists at all. Only the two reference paths (explicit softmax
+        // and the fused A/B variant) need the flat {2T, 2T} plane.
         const bool flat_mask = s.opt.explicit_attn || s.opt.fused_attn;
-        s.kq_mask = flat_mask
-            ? ggml_new_tensor_2d(s.ctx_io, GGML_TYPE_F16, N, N)
-            : ggml_new_tensor_4d(s.ctx_io, GGML_TYPE_F16, T, T, 1, 2);
+        s.kq_mask = flat_mask ? ggml_new_tensor_2d(s.ctx_io, GGML_TYPE_F16, N, N)
+                              : nullptr;
 
         // DBCache device buffer. Allocated unconditionally so the io buffer
         // layout is identical in cache and non-cache runs.
@@ -503,12 +518,9 @@ void Dit::prepare(const std::vector<float> & cond, int64_t prompt_frames, int64_
         }
         ggml_backend_tensor_set(s.rope_pos_, pos.data(), 0, pos.size() * sizeof(int32_t));
 
-        // Additive key mask.
-        //   lane 0: no mask at all (all keys visible).
-        //   lane 1: may attend only to its own target columns [P, T); its
-        //           prefix keys are removed, which is what the reference's
-        //           uncond branch (sequence length L, no prefix) does.
-        // flash_attn_ext requires an F16 mask.
+        // Flat additive key mask, only for the reference paths.
+        //   lane 0 rows: may attend to all of lane 0
+        //   lane 1 rows: may attend only to lane 1's target columns [T+P, 2T)
         if (flat_mask) {
             std::vector<ggml_fp16_t> mh(static_cast<size_t>(N) * N);
             for (int64_t r = 0; r < N; ++r) {
@@ -521,14 +533,6 @@ void Dit::prepare(const std::vector<float> & cond, int64_t prompt_frames, int64_
                         blocked ? ggml_fp32_to_fp16(kNegInf) : ggml_fp16_t(0);
                 }
             }
-            ggml_backend_tensor_set(s.kq_mask, mh.data(), 0, mh.size() * sizeof(ggml_fp16_t));
-        } else {
-            // plane 0 = zeros, plane 1 = -inf on prefix columns
-            std::vector<ggml_fp16_t> mh(static_cast<size_t>(T) * T * 2, ggml_fp16_t(0));
-            const ggml_fp16_t neg = ggml_fp32_to_fp16(kNegInf);
-            for (int64_t r = 0; r < T; ++r)
-                for (int64_t c = 0; c < prompt_frames; ++c)
-                    mh[static_cast<size_t>(T) * T + static_cast<size_t>(r) * T + c] = neg;
             ggml_backend_tensor_set(s.kq_mask, mh.data(), 0, mh.size() * sizeof(ggml_fp16_t));
         }
     }
@@ -752,5 +756,6 @@ std::vector<float> Dit::sample(const std::vector<float> & noise, DitStats * stat
 }
 
 } // namespace svs
+
 
 
