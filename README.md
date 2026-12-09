@@ -81,6 +81,7 @@ DBCache 默认关闭：
 --cache-threshold 0.06  velocity 相对 L1 变化阈值
 --cache-max-cont 3      连续命中上限
 --explicit-attn         用显式 attention（更确定性，但占 2.1 GB）
+--no-coopmat2           全局关闭 coopmat2（逐位可复现，2.4–3.0× 慢）
 ```
 
 ## 参考实现与对拍
@@ -97,18 +98,24 @@ build/svs/svs_cli.exe ... --stage denoise --ref-dir build/ref2 --steps 2
 
 ## 已知问题
 
-**`ggml_flash_attn_ext` 在 Vulkan 上不确定。** 同一条命令跑两次（8 步）：
+**`ggml-vulkan` 的 coopmat2 路径在 Turing（RTX 20xx）上非确定。** 同一条命令
+重复运行结果不逐位一致；`GGML_VK_DISABLE_COOPMAT2=1` 可变成逐位一致（实测
+`identical=True`），代价是 2.4–3.0× 变慢（25–31 s → 73 s）。
 
-| attention | cosine | max |
-|---|---|---|
-| 显式 softmax | 0.99997318 | 0.082 |
-| flash | 0.99882215 | 1.04 |
+关闭后精度反而略好，说明 cm2 路径在 Turing 上不只是不确定，精度也略差：
 
-32 步整条流水线的波形 cosine 只有 0.748——这是当前最大的质量隐患。
-`--explicit-attn` 可规避，但与缓存模式的两张图一起会超出 8 GB 显存。
+| 模式 | 32 步耗时 | 确定性 | vel_cond | waveform |
+|---|---|---|---|---|
+| 默认（coopmat2 开） | 25–31 s | 否 | 0.99999572 | 0.99992666 |
+| `--no-coopmat2` | 73 s | **逐位一致** | 0.99999965 | 0.99998179 |
+
+已排除：split-K（本项目 `split_k=1`，reduce 不参与）、async 提交、命令缓冲
+串行化、算子融合，以及「只有 FA 的 cm2 kernel」这一假设（把 Turing 上的
+`FA_COOPMAT2` 强制降级到 `FA_SCALAR` 后仍然不一致，且慢 3×）。所以问题在
+coopmat2 matmul 本身，属 upstream 范畴。
 
 详见 [NOTES.md](NOTES.md)，其中记录了 20 条实现坑、图优化分析、以及 DBCache
-的完整设计与实测数据。
+与本次 coopmat2 排查的完整实测数据。
 
 ## License
 
