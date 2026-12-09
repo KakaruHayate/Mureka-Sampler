@@ -1,4 +1,4 @@
-﻿// SoulX-Singer SVS runtime -- DiT implementation.
+// SoulX-Singer SVS runtime -- DiT implementation.
 //
 // CFG lane layout: both lanes are fused into ONE sequence of 2T tokens so a
 // single graph computes both branches.
@@ -698,7 +698,10 @@ std::vector<float> Dit::sample(const std::vector<float> & noise, DitStats * stat
     std::vector<float> rm_host(use_cache ? span : 0);
     // Velocity of the previous step's positive lane, for the hit/miss metric.
     std::vector<float> prev_vel(use_cache ? lane : 0);
+    std::vector<float> prev_neg(use_cache ? lane : 0);
     bool have_prev_vel = false;
+    // Drift summed over consecutive cached steps (gsv.cpp max_accum gate).
+    double accum = 0.0;
     // Decided at the end of the previous step: exactly ONE graph runs per step.
     bool want_cached = false;
     // ---- Uncond reuse (from gsv.cpp) ----
@@ -833,6 +836,8 @@ std::vector<float> Dit::sample(const std::vector<float> & noise, DitStats * stat
             }
 
             if (use_cache) {
+                // A full step is a refresh: the accumulated drift starts over.
+                accum = 0.0;
                 // Refresh the TaylorSeer anchors: rm = hm - hf, with the
                 // first-order derivative taken over the full-step gap.
                 ggml_backend_tensor_get(s.g_full.rm_out, rm_host.data(), 0, span * sizeof(float));
@@ -854,32 +859,47 @@ std::vector<float> Dit::sample(const std::vector<float> & noise, DitStats * stat
         }
 
         // ---- decide whether the NEXT step may reuse this residual ----
-        // Metric: relative L1 change of the positive-lane velocity between
-        // consecutive steps. Cheap (pred is already on the host) and it has a
-        // natural scale, unlike a raw hidden-state residual.
+        // Metric: relative L1 change of each lane's velocity between consecutive
+        // steps, evaluated on every `cache_downsample`-th frame (ports the
+        // dbcache_downsample idea: subsampling a relative L1 leaves the ratio on
+        // the same scale while cutting the host work).
         if (use_cache) {
+            const int64_t ds = std::max<int64_t>(1, s.opt.cache_downsample);
             const float * pos = pred.data();
             const float * neg = pred.data() + lane;
             float d_cond = 0.0f, d_uncond = 0.0f;
             if (have_prev_vel) {
                 double num_c = 0, den_c = 0, num_u = 0, den_u = 0;
-                for (size_t i = 0; i < lane; ++i) {
-                    num_c += std::fabs(pos[i] - prev_vel[i]);
-                    den_c += std::fabs(prev_vel[i]);
-                    num_u += std::fabs(neg[i] - prev_vel[i]);
-                    den_u += std::fabs(prev_vel[i]);
+                for (int64_t f = 0; f < s.target_frames; f += ds) {
+                    const size_t base = static_cast<size_t>(f) * kMelDim;
+                    for (int64_t b = 0; b < kMelDim; ++b) {
+                        const size_t i = base + b;
+                        num_c += std::fabs(pos[i] - prev_vel[i]);
+                        den_c += std::fabs(prev_vel[i]);
+                        // The uncond metric needs its own history: comparing the
+                        // negative lane against the positive lane's previous
+                        // velocity measured branch divergence, not drift.
+                        num_u += std::fabs(neg[i] - prev_neg[i]);
+                        den_u += std::fabs(prev_neg[i]);
+                    }
                 }
                 const double eps = 1e-12;
                 d_cond   = static_cast<float>(num_c / std::max(den_c, eps));
                 d_uncond = static_cast<float>(num_u / std::max(den_u, eps));
             }
             if (have_prev_vel) {
+                // Second safety gate: force a full step once the drift summed
+                // over consecutive cached steps reaches the limit.
+                const bool accum_ok = s.opt.cache_max_accum <= 0.0f ||
+                                      accum < static_cast<double>(s.opt.cache_max_accum);
                 want_cached = (d_cond < s.opt.residual_threshold &&
                                d_uncond < s.opt.residual_threshold &&
+                               accum_ok &&
                                next >= s.opt.warmup_steps && next != last);
             }
-            for (size_t i = 0; i < lane; ++i) prev_vel[i] = pos[i];
+            for (size_t i = 0; i < lane; ++i) { prev_vel[i] = pos[i]; prev_neg[i] = neg[i]; }
             have_prev_vel = true;
+            accum += std::max(d_cond, d_uncond);
             if (stats) {
                 stats->diff_cond.push_back(d_cond);
                 stats->diff_uncond.push_back(d_uncond);
@@ -930,6 +950,7 @@ std::vector<float> Dit::sample(const std::vector<float> & noise, DitStats * stat
 }
 
 } // namespace svs
+
 
 
 

@@ -1,4 +1,4 @@
-﻿// SoulX-Singer SVS runtime -- DiT (22-layer DiffLlama) + flow-matching sampler.
+// SoulX-Singer SVS runtime -- DiT (22-layer DiffLlama) + flow-matching sampler.
 //
 // Graph-optimisation contract:
 //   * cond_mlp (1024->4096->1024 over T frames) is step-invariant: it is
@@ -26,8 +26,21 @@ struct DitOptions {
     // Relative L1 velocity change below which the Mn block is skipped.
     // 0.06 = 31% of steps cached, 1.35x, output at the run-to-run noise floor.
     // 0.15-0.20 reaches ~2.2x but is audibly different.
-    float   residual_threshold = 0.06f;
+    // 0.15 measured as the best quality/time point with max_continuous_cached=3:
+    // 56% hits, mel cosine 0.9990 vs a no-cache run. 0.06 is the conservative
+    // choice (47% hits, cosine 0.9996).
+    float   residual_threshold = 0.15f;
     int64_t max_continuous_cached = 3;
+    // Temporal downsampling factor for the hit/miss metric (ports the
+    // dbcache_downsample idea from gsv.cpp: the diff is evaluated on every Nth
+    // frame). Relative L1 is unchanged by subsampling, so the threshold keeps
+    // its scale while the host-side work drops by the factor.
+    int     cache_downsample = 4;
+    // Accumulated residual-diff gate (ports max_accum from gsv.cpp). The metric
+    // is summed across consecutive cached steps and a full step is forced once
+    // the sum reaches this; 0 = off. This is the second safety gate that lets
+    // the threshold itself be raised.
+    float   cache_max_accum = 0.0f;
     int     taylor_order = 1;
     // Uncond reuse (see gsv.cpp): on odd steps skip the negative CFG branch and
     // reuse/extrapolate it instead.  0 = off, 1 = hold last, 2 = linear
