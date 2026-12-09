@@ -181,6 +181,7 @@ int main(int argc, char ** argv) {
             std::printf("[svs] coopmat2 disabled entirely (slow fallback)\n");
         }
 
+        const auto t_proc = std::chrono::steady_clock::now();
         ggml_backend_t backend = ggml_backend_init_by_name(backend_nm.c_str(), nullptr);
         if (!backend) {
             std::fprintf(stderr, "[svs] available devices:\n");
@@ -191,6 +192,9 @@ int main(int argc, char ** argv) {
             throw std::runtime_error("svs: cannot init backend " + backend_nm);
         }
 
+        std::printf("[svs] backend init: %.1f ms\n",
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_proc).count());
+        std::fflush(stdout);
         const auto t0 = std::chrono::steady_clock::now();
         auto model = svs::load_model(model_path, backend);
         svs::build_modulation_bank(*model, backend);
@@ -203,9 +207,12 @@ int main(int argc, char ** argv) {
         std::printf("[svs] prompt segments: %zu\n", psegs.size());
         const auto tsegs  = svs::parse_metadata_file(tmeta);
         std::printf("[svs] target segments: %zu\n", tsegs.size());
+        const auto t_score = std::chrono::steady_clock::now();
         const svs::Score ps = svs::build_score(psegs.front(), phones);
         std::printf("[svs] prompt score ok\n");
         const svs::Score ts = svs::build_score(tsegs.front(), phones);
+        std::printf("[svs] score: %.1f ms\n",
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_score).count());
         if (!ref_dir.empty()) {
             FILE * f1 = std::fopen((ref_dir + "/cpp_prompt_mel2note.bin").c_str(), "wb");
             if (f1) { std::fwrite(ps.mel2note.data(), 4, ps.mel2note.size(), f1); std::fclose(f1); }
@@ -221,12 +228,15 @@ int main(int argc, char ** argv) {
 
         // ---- reference mel ----
         const auto wav = load_wav_mono(pwav, svs::kSampleRate);
+        const auto t_mel = std::chrono::steady_clock::now();
         svs::MelFrontend mel{model.get()};
         auto ref_mel = mel.compute(std::vector<float>(wav.begin(), wav.begin() + std::min<int64_t>(
             static_cast<int64_t>(wav.size()), ps.frames * svs::kHop)));
         if (static_cast<int64_t>(ref_mel.size()) != ps.frames * svs::kNumMels)
             throw std::runtime_error("svs: mel frames " + std::to_string(ref_mel.size() / svs::kNumMels) +
                                      " != score frames " + std::to_string(ps.frames));
+        std::printf("[svs] mel: %.1f ms\n",
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_mel).count());
         if (!ref_dir.empty()) compare_npy(ref_dir + "/reference_mel.npy", ref_mel, "reference_mel", nullptr,
                                          {ps.frames, svs::kNumMels});
         if (!ref_dir.empty()) {
@@ -245,9 +255,12 @@ int main(int argc, char ** argv) {
         cond.model   = model.get();
         if (!ref_dir.empty() && has_flag(argc, argv, "--dump-block0"))
             cond.dbg_path = ref_dir + "/cpp_block0.bin";
+        const auto t_cond = std::chrono::steady_clock::now();
         auto pc = cond.run(ps, 0, control == "melody");
         auto tc = cond.run(ts, shift, control == "melody");
         pc.insert(pc.end(), tc.begin(), tc.end());
+        std::printf("[svs] conditioning: %.1f ms\n",
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cond).count());
         if (!ref_dir.empty()) compare_npy(ref_dir + "/conditioning.npy", pc, "conditioning", nullptr,
                                          {ps.frames + ts.frames, svs::kCondDim});
         if (!ref_dir.empty()) {
@@ -424,6 +437,9 @@ int main(int argc, char ** argv) {
         write_wav(out_wav, audio, svs::kSampleRate);
         if (!ref_dir.empty()) compare_npy(ref_dir + "/waveform.npy", audio, "waveform", nullptr);
         std::printf("[svs] wrote %s\n", out_wav.c_str());
+        std::printf("[svs] total: %.1f ms\n",
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_proc).count());
+        std::fflush(stdout);
         ggml_backend_free(backend);
         return 0;
     } catch (const std::exception & e) {
