@@ -75,7 +75,8 @@ kernel（否则是两次 matmul + `silu` + `mul` 三个 kernel）。张量数 58
 | Vocos | ~2.3 s |
 
 attention 经过两轮优化（CFG 两条 lane 从融合 2T 序列改为两次无 mask 的分段调用），
-单步 GPU 时间从 1080 ms 降到 745 ms（-31%）。
+单步 GPU 时间从 1080 ms 降到 745 ms（-31%）。iSTFT 已搬到 GPU（一次 matmul，窗口与
+Hermitian 对称折进常量矩阵），host 侧只剩 overlap-add：243 ms → 37 ms。
 
 ## 构建
 
