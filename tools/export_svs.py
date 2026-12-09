@@ -114,10 +114,13 @@ def collect(sd):
         add(lp + "self_attn.k_proj.weight", sd[p + "self_attn.k_proj.weight"])
         add(lp + "self_attn.v_proj.weight", sd[p + "self_attn.v_proj.weight"])
         add(lp + "self_attn.o_proj.weight", sd[p + "self_attn.o_proj.weight"])
-        # gate_proj is the gate half; up_proj is the up half. The runtime
-        # splits them again, so keep them separate and correctly ordered.
-        add(lp + "mlp.gate_proj.weight", sd[p + "mlp.gate_proj.weight"])
-        add(lp + "mlp.up_proj.weight", sd[p + "mlp.up_proj.weight"])
+        # gate and up are merged into ONE {kHidden, 2*kFfn} weight so the runtime
+        # does a single matmul and feeds it straight to ggml_swiglu, which halves
+        # ne0 into gate|up. torch.cat(dim=0) on (kFfn, kHidden) puts gate's rows
+        # first, which is what the GLU kernel expects; this is byte-identical to
+        # tools/repack_svsw.py --gate-up, kept for already-exported files.
+        add(lp + "mlp.gate_up_proj.weight",
+            torch.cat([sd[p + "mlp.gate_proj.weight"], sd[p + "mlp.up_proj.weight"]], dim=0))
         add(lp + "mlp.down_proj.weight", sd[p + "mlp.down_proj.weight"])
         add(lp + "input_layernorm.to_weight.weight", sd[p + "input_layernorm.to_weight.weight"])
         add(lp + "input_layernorm.to_weight.bias", sd[p + "input_layernorm.to_weight.bias"])
@@ -204,8 +207,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--checkpoint", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--dtype", default="f32", choices=["f32", "f16", "q8"],
-                    help="q8 = Q8_0 for the big matmul weights, f16 for the rest")
+    ap.add_argument("--dtype", default="f16", choices=["f32", "f16", "q8"],
+                    help="f16 is the shipping format (and the only one we build a "
+                         "GGUF from); f32 is for parity debugging, q8 is opt-in")
     args = ap.parse_args()
 
     sd = torch.load(args.checkpoint, map_location="cpu", weights_only=False)["state_dict"]
