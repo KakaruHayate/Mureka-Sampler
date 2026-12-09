@@ -89,10 +89,16 @@ ggml_tensor * self_attn(ggml_context * ctx, ggml_tensor * x, ggml_tensor * kq_ma
     // RoPE runs on the fused sequence: the two lanes use different position
     // ramps (the uncond lane's target starts at 0), and rope_ext takes a single
     // {n} pos vector, so it must see both lanes laid out flat.
-    q = ggml_rope_ext(ctx, q, rope_pos, nullptr, kHeadDim, GGML_ROPE_TYPE_NEOX, 0,
-                      kRopeTheta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
-    k = ggml_rope_ext(ctx, k, rope_pos, nullptr, kHeadDim, GGML_ROPE_TYPE_NEOX, 0,
-                      kRopeTheta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+    //
+    // In-place: the Vulkan rope kernel launches one workgroup per row (a row is
+    // only head_dim floats = 256 B here) with 256 threads for n_dims/2 = 32
+    // pairs, so it is latency/occupancy bound. Writing back to the lines just
+    // read keeps them in cache instead of streaming a second buffer out.
+    // q and k are dead after this point, so aliasing is safe.
+    q = ggml_rope_ext_inplace(ctx, q, rope_pos, nullptr, kHeadDim, GGML_ROPE_TYPE_NEOX, 0,
+                              kRopeTheta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+    k = ggml_rope_ext_inplace(ctx, k, rope_pos, nullptr, kHeadDim, GGML_ROPE_TYPE_NEOX, 0,
+                              kRopeTheta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
 
     if (explicit_attn) {
         ggml_tensor * kp = ggml_cont(ctx, ggml_permute(ctx, k, 0, 2, 1, 3));   // {hd, N, heads}
