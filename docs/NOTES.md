@@ -1,5 +1,49 @@
 # SoulX-Singer SVS runtime — 实现笔记
 
+> 这份文档是**工程日志**：记录每一步为什么这么做、踩了哪些坑、以及支撑结论的实测数据。
+> 它不是使用说明（见 [BUILD.md](BUILD.md) / [API.md](API.md)），也不是性能报告
+> （见 [BENCHMARK.md](BENCHMARK.md)）。
+>
+> **读之前注意**：文档按时间顺序累积，早期章节的数字是在两个 bug 修复之前测的
+> （iSTFT 裁剪与帧数，见「两个真 bug」一节）。凡是受影响的结论都已就地标注，
+> 但如果你只想看当前有效的数字，直接看 [BENCHMARK.md](BENCHMARK.md)。
+
+## 目录（按主题，正文按时间顺序）
+
+**基线**
+
+- 环境与版本 · 对拍结果 · 性能 · 基线用例（项目规定）
+
+**踩过的坑**
+
+- 关键坑（按踩到的顺序）· 精度预算：F16 推理到底损失了什么 · 已知问题
+
+**性能剖析**
+
+- 性能剖析（4 步累计）· attention：为什么占 47.5% · RoPE：为什么慢
+- vocoder 慢在哪：网络，不是 DSP（以及 dwconv 重写）· conditioning 的 115 ms 是编译
+- 启动开销剖析（以及为什么 pipeline 缓存没用）· 计算图审计（当前还剩什么）
+
+**优化（已完成 / 已否决）**
+
+- 参考 gsv.cpp 的优化 · FLASH_ATTN 用 F16 的 k/v（最大单项收益）
+- 融合序列 2T → T+L · `RMS_NORM_MUL` 融合（找到根因但拿不下）
+- iSTFT 搬到 GPU · FFN 与 elementwise · mel 提取改用 pocketfft
+- ggml 补丁：rope kernel 的 workgroup 占用率 · 两条新线索的探索结果 · 图优化缺口
+- 试过：gsv.cpp 的「跳过第一步」（结论：这里没用）
+
+**加速：DBCache**
+
+- DBCache（FnB0 + TaylorSeer 一阶）· DBCache 参数扫描（修正版）
+- 附：DBCache 的早期扫描（已被取代，仅保留稳定性发现）
+
+**正确性与交付**
+
+- **两个真 bug（iSTFT 裁剪 + 帧数）** ← 想了解验证方法先看这节
+- 推理服务化：C ABI + HTTP 接口契约 · 精度与量化（M2）· GGUF 导出（通用格式）
+
+---
+
 ## 环境与版本
 
 | 项 | 值 |
@@ -7,8 +51,8 @@
 | ggml | **v0.19.0** @ `30bf8685ed4eb0a47f2b06229543327749904150` |
 | GPU | RTX 2070 8GB |
 | Vulkan | SDK 1.4.363, instance 1.4.362 |
-| 工具链 | MSVC 14.50.35717 (BuildTools), CMake 4.4.3, Ninja（VS 自带） |
-| 权重 | `J:\SoulX-Singer-main\pretrained_models\SoulX-Singer\model.pt` (2.82 GB, FP32) |
+| 工具链 | MSVC 14.50 (BuildTools), CMake 4.4.3, Ninja（VS 自带） |
+| 权重 | SoulX-Singer 官方 `model.pt`（2.82 GB, FP32），路径由你自己指定 |
 
 Vulkan 能力：`fp16: 1 | bf16: 1 | int dot: 1 | matrix cores: NV_coopmat2v`
 （早期判断修正：Turing 上的 Vulkan 确有 coopmat2 路径。）

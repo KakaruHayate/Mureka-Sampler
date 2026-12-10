@@ -15,9 +15,15 @@ import sys
 
 import torch
 
-REPO = r"J:\SoulX-Singer-main"
+# The SoulX-Singer checkout is external: it holds the weights and the example assets
+# this repository does not redistribute. Point SOULX_SINGER_DIR at it.
+REPO = os.environ.get("SOULX_SINGER_DIR", "")
+if not REPO:
+    raise SystemExit("set SOULX_SINGER_DIR to a SoulX-Singer checkout")
 sys.path.insert(0, REPO)
 from soulxsinger.utils.data_processor import DataProcessor  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 dp = DataProcessor(hop_size=480, sample_rate=24000,
                    phoneset_path=os.path.join(REPO, "soulxsinger", "utils", "phoneme", "phone_set.json"),
@@ -27,9 +33,9 @@ files = [
     os.path.join(REPO, "example", "audio", "zh_prompt.json"),
     os.path.join(REPO, "example", "audio", "music.json"),
     os.path.join(REPO, "example", "audio", "zh_target.json"),
-    r"J:\mureka-sampler\build\ref2\prompt_meta.json",
-    r"J:\mureka-sampler\build\ref2\target_meta.json",
-    r"J:\mureka-sampler\build\eq\target_meta.json",
+    os.path.join(ROOT, "build", "ref2", "prompt_meta.json"),
+    os.path.join(ROOT, "build", "ref2", "target_meta.json"),
+    os.path.join(ROOT, "build", "eq", "target_meta.json"),
 ]
 
 print("%-58s %6s %6s %8s  %s" % ("file", "json", "torch", "f0_len", "duration_sum"))

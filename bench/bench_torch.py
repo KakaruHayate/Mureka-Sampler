@@ -11,7 +11,7 @@ numbers are comparable with the ggml build. Peak VRAM comes from torch's allocat
 plus nvidia-smi process sampling.
 
 Run with the conda env that has CUDA torch:
-    E:\\anaconda3\\envs\\diffsinger\\python.exe bench\\bench_torch.py --reps 3
+    python bench\\bench_torch.py --reps 3
 """
 import argparse
 import copy
@@ -27,8 +27,12 @@ import numpy as np
 import soundfile as sf
 import torch
 
-REPO = r"J:\SoulX-Singer-main"
-OUT = r"J:\mureka-sampler\build\bench"
+# The SoulX-Singer checkout is external: it holds the weights and the example assets
+# this repository does not redistribute. Point SOULX_SINGER_DIR at it.
+REPO = os.environ.get("SOULX_SINGER_DIR", "")
+if not REPO:
+    raise SystemExit("set SOULX_SINGER_DIR to a SoulX-Singer checkout")
+OUT = os.path.join(ROOT, "build", "bench")
 sys.path.insert(0, REPO)
 
 from omegaconf import OmegaConf          # noqa: E402
@@ -41,6 +45,8 @@ from soulxsinger.utils.file_utils import load_config             # noqa: E402
 # audio_utils.load_wav (resample then mono-mean) are reproduced exactly.
 import soulxsinger.utils.data_processor as _dpmod            # noqa: E402
 import torchaudio                                            # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def _load_wav_sf(path, sample_rate):

@@ -203,7 +203,10 @@ int HttpServer::run(const std::string & bind_addr, int port, const Handler & han
         if (!read_request(client, &req, &err_status)) {
             HttpResponse r;
             r.status = err_status;
-            r.body = "{\"ok\":false,\"error\":{\"code\":\"invalid_request\",\"message\":\"malformed request\"}}";
+            // Keep the JSON code consistent with the status, per docs/API.md section 4.
+            r.body = (err_status == 413)
+                ? "{\"ok\":false,\"error\":{\"code\":\"payload_too_large\",\"message\":\"request body too large\"}}"
+                : "{\"ok\":false,\"error\":{\"code\":\"invalid_request\",\"message\":\"malformed request\"}}";
             send_response(client, r);
             svs_close_socket(client);
             continue;

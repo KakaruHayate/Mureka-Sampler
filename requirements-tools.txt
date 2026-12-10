@@ -1,0 +1,11 @@
+# 运行时会用到的 Python 工具依赖（可选）
+#
+# C++ 运行时本身不需要任何 Python 包。这里只列 tools/ 下导出模型、生成参考实现所需：
+#   tools/export_svs.py   读官方 checkpoint 并导出 GGUF
+#   tools/ref_svs.py      torch/numpy 重写的参考实现，用于逐阶段对拍
+#
+# 版本按项目验证过的环境给出，通常更宽松也能跑。
+# CUDA 版本的 torch 请按自己的驱动从 https://pytorch.org 选择对应 index。
+numpy>=1.24
+soundfile>=0.12
+torch>=2.1

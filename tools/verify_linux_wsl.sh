@@ -5,8 +5,9 @@
 # v. 2.0. If a copy of the MPL was not distributed with this file, You can
 # obtain one at https://mozilla.org/MPL/2.0/.
 #
-# Reproduce the CI `build-linux` job locally (e.g. from Windows via
-# `wsl -d Ubuntu -- bash /mnt/j/mureka-sampler/tools/verify_linux_wsl.sh`).
+# Reproduce the CI `build-linux` job locally. From Windows, for example:
+#   wsl -d Ubuntu -- bash ./tools/verify_linux_wsl.sh
+# (inside WSL, point it at wherever the repository is mounted).
 #
 # Worth having: development happened on MSVC first, and MSVC accepts several things
 # libstdc++ does not (Microsoft-only file APIs, and standard headers pulled in

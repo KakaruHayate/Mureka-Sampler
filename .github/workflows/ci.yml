@@ -10,7 +10,7 @@
 # against the pinned ggml, the ggml patches apply, and the contract self-test passes.
 # It does NOT run inference -- the model is 1.4 GB, is not in the repository, and the
 # runners have no GPU, so a synthesis test would prove nothing. Synthesis parity stays
-# a local, documented procedure (NOTES.md).
+# a local, documented procedure (docs/NOTES.md).
 #
 # Two build jobs on purpose:
 #   build-linux   Vulkan OFF. Fast, no SDK, no GPU, and the only job that is a hard
@@ -134,13 +134,18 @@ jobs:
             Write-Host "$name --help ok"
           }
 
-  license-headers:
-    # Guards the relicensing: every file we author must carry the SPDX tag.
+  hygiene:
+    # Guards three things that rot silently: the MPL headers, documentation links
+    # (files move), and the absence of local absolute paths in tracked files.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Check SPDX headers
+      - name: SPDX headers
         run: python3 tools/check_spdx.py
+      - name: Documentation links and encoding
+        run: python3 tools/check_docs.py
+      - name: No local absolute paths
+        run: python3 tools/check_paths.py
 
   patch-applies:
     # The vendored ggml is patched; make sure the patch still applies to the pinned

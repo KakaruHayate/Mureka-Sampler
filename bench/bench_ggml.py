@@ -18,10 +18,16 @@ import sys
 import threading
 import time
 
+# The SoulX-Singer checkout is external: it holds the weights and the example assets
+# this repository does not redistribute. Point SOULX_SINGER_DIR at it.
+REPO = os.environ.get("SOULX_SINGER_DIR", "")
+if not REPO:
+    raise SystemExit("set SOULX_SINGER_DIR to a SoulX-Singer checkout")
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = os.path.join(ROOT, "build", "svs", "svs_cli.exe")
 MODEL = os.path.join(ROOT, "models", "svs-f16c.guq.gguf")
-SX = r"J:\SoulX-Singer-main"
+SX = REPO
 OUT = os.path.join(ROOT, "build", "bench")
 
 ARGS = [

@@ -12,8 +12,14 @@ import soundfile as sf
 import torch
 import torchaudio
 
-REPO = r"J:\SoulX-Singer-main"
-OUT = r"J:\mureka-sampler\build\bench"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+# The SoulX-Singer checkout is external: it holds the weights and the example assets
+# this repository does not redistribute. Point SOULX_SINGER_DIR at it.
+REPO = os.environ.get("SOULX_SINGER_DIR", "")
+if not REPO:
+    raise SystemExit("set SOULX_SINGER_DIR to a SoulX-Singer checkout")
+OUT = os.path.join(ROOT, "build", "bench")
 os.makedirs(OUT, exist_ok=True)
 
 

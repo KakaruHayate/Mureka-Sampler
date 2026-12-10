@@ -14,7 +14,9 @@ import os
 import numpy as np
 import soundfile as sf
 
-OUT = r"J:\mureka-sampler\build\bench"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+OUT = os.path.join(ROOT, "build", "bench")
 
 
 def load(n):

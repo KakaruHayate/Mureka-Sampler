@@ -23,7 +23,7 @@ import soundfile as sf
 import torch
 import torchaudio
 
-ROOT = r"J:\mureka-sampler"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = os.path.join(ROOT, "build", "svs", "svs_cli.exe")
 MODEL = os.path.join(ROOT, "models", "svs-f16c.guq.gguf")
 REF = os.path.join(ROOT, "build", "ref2_new")
