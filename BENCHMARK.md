@@ -169,7 +169,42 @@ TaylorSeer 的一阶外推（cached 步的残差复用是误差源，而不是�
 
 ## 结论
 
-1. **ggml/Vulkan 全面胜出**：稳态 7.68× 实时 vs torch 2.03×（快 3.8×），显存少 21%，加载快 12×。
-2. **DBCache 是最大增量**：DiT 14.08 → 7.50 s（1.88×），命中率 59.4%，代价是 mel 余弦 0.99948（听感相关见下一节）。
-3. **vocoder 已从 5.6× 劣势收窄到 3.1×**：靠把 depthwise conv 从 `im2col + batched matvec` 改成移位乘加（`src/svs/dwconv.h`），compute 598 → 278 ms。torch 仍然更快是因为 cudnn 的 conv 有原生 depthwise kernel，而 ggml-vulkan 没有。
-4. PyTorch 的 denoise 慢主要不是算力问题：32 步 × cfg2 × 22 层 ≈ 2 万+次 eager kernel launch；ggml 一次 graph upload 提交整个 step。
+1. **ggml/Vulkan 全面胜出**：稳态 7.92× 实时 vs torch 2.03×（快 3.9×），显存少 24%，加载快 12×。
+2. **DBCache 是最大增量**：DiT 15.68 → 7.40 s（2.12×），命中率 59.4%，代价是 mel 余弦 0.99948（听感相关见下一节）。
+3. **vocoder 已从 5.6× 劣势收窄到 3.2×**：靠把 depthwise conv 从 `im2col + batched matvec`
+   改成移位乘加（`src/svs/dwconv.h`），compute 598 → 278 ms。
+4. **DiT 赢在结构，vocoder 输在算力**——两者不是同一件事，详见下节。
+
+## 为什么 DiT 快 4× 而 vocoder 慢 3.2×
+
+这不是「vocoder 的 matmul 有问题」。实测两边的算子级数据后结论很清楚。
+
+**ggml 的 matmul 效率在两个网络里一样（10.4–12.5 TFLOPS）**：
+DiT 的 qkv/o_proj/gate_up/down_proj 分别是 11289 / 11096 / 11393 / 12472 GFLOPS，
+vocoder 的 pwconv1/pwconv2 是 10867 / 9526 GFLOPS。
+
+**torch 的 matmul 其实比我们快 2.4×**（`torch.profiler`，32 步 DiT + 1 次 vocoder，共 29.08 s）：
+
+| 内核 | ms | 占比 |
+|---|---|---|
+| cuDNN SoftMaxForward（**未融合**）| 6995.6 | **24.1%** |
+| cutlass gemm 64×64 tn（attention QK^T）| 4248.4 | 14.6% |
+| elementwise（LN/GELU/残差）| 3264.5 | 11.2% |
+| float16_copy（**autocast 转换**）| 3031.8 | **10.4%** |
+| turing_fp16 gemm 256×128（FFN 线性层）| 2855.1 | 9.8% |
+| cutlass gemm 64×64 nn（attention PV）| 2508.9 | 8.6% |
+| BUnaryFunctor | 2025.5 | 7.0% |
+
+按 FLOP 折算：torch 的 FFN 线性层 **≈28 TFLOPS**、attention 两个 gemm **≈27 TFLOPS**
+（ggml 是 11.4）。**但 torch 把 56% 的时间花在非 matmul 上**：独立 softmax kernel 7.0 s
+（每次读写完整 `[2,16,5614,5614]` fp16 ≈ 2.0 GB，纯带宽打满——即「物化 T×T 再 softmax」，
+不是 flash attention）+ autocast 的 fp16 拷贝 3.0 s + 逐元素 6.2 s。
+
+ggml 用 `ggml_flash_attn_ext`，QK^T+softmax+PV 融在一个 kernel 里，T×T 从不落地；再叠加
+融合 CFG 与整图提交，那 56% 基本不存在。**所以 DiT 我们赢在结构。**
+
+vocoder 没有任何 attention、只有一次前向，torch 那边没有可以被削掉的结构浪费，
+于是它 2.4 倍的 kernel 优势直接体现——**vocoder 输在纯算力**。
+
+推论：缩小 vocoder 差距的唯一路径是把 ggml 的 matmul 效率从 10.4 提到 ~28 TFLOPS，
+而上面实测证明上游也没有做。不是调图能解决的。
