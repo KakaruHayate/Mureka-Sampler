@@ -88,12 +88,22 @@ struct Model {
     ggml_context * bank_ctx = nullptr;
     ggml_backend_buffer_t bank_buf = nullptr;
 
+    // Depthwise-conv tap tables. ggml stores a depthwise kernel as {K, 1, C}, where
+    // the C taps of one channel are strided by K, so a single tap is not a
+    // contiguous slice. dwconv_direct() needs one contiguous K-vector per tap, so
+    // every *.dwconv.weight is transposed to {C, K} once at load (same layout as
+    // gsv.cpp). Keyed by the original weight name.
+    TensorStore dw;
+    ggml_context * dw_ctx = nullptr;
+    ggml_backend_buffer_t dw_buf = nullptr;
+
     ~Model();
 };
 
 // Pack the per-layer AdaRMSNorm projections into one modulation bank.
 // Must be called after load_model(); creates a second backend buffer.
 void build_modulation_bank(Model & model, ggml_backend_t backend);
+void build_dw_bank(Model & model, ggml_backend_t backend);
 void free_modulation_bank(Model & model);
 
 // Load an SVSW container into a backend-resident weight buffer.

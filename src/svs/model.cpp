@@ -26,6 +26,8 @@ ggml_tensor * TensorStore::get(const std::string & name) const {
 }
 
 Model::~Model() {
+    if (dw_buf) ggml_backend_buffer_free(dw_buf);
+    if (dw_ctx) ggml_free(dw_ctx);
     if (buf) ggml_backend_buffer_free(buf);
     if (ctx) ggml_free(ctx);
 }
@@ -157,6 +159,65 @@ void read_as_f32(ggml_tensor * t, float * dst, int64_t n) {
 }
 
 } // namespace
+
+// Transpose every depthwise kernel from ggml's {K, 1, C} to {C, K}. See the note
+// on Model::dw: the forward path needs one contiguous tap vector per channel, and
+// the ggml layout interleaves taps per channel instead.
+void build_dw_bank(Model & model, ggml_backend_t backend) {
+    static const std::string kSuffix = ".dwconv.weight";
+    std::vector<std::string> names;
+    for (const auto & kv : model.w.all()) {
+        if (kv.first.size() > kSuffix.size() &&
+            kv.first.compare(kv.first.size() - kSuffix.size(), kSuffix.size(), kSuffix) == 0) {
+            names.push_back(kv.first);
+        }
+    }
+    if (names.empty()) return;   // no depthwise convs in this checkpoint
+
+    ggml_init_params ip{};
+    ip.mem_size   = names.size() * (sizeof(ggml_tensor) + 512) + (1ull << 20);
+    ip.mem_buffer = nullptr;
+    ip.no_alloc   = true;
+    ggml_context * ctx = ggml_init(ip);
+    if (!ctx) throw std::runtime_error("svs: dw bank ggml_init failed");
+
+    for (const auto & nm : names) {
+        ggml_tensor * src = model.w.get(nm);          // {K, 1, C}
+        const int64_t K = src->ne[0];
+        const int64_t C = src->ne[2];
+        ggml_tensor * dst = ggml_new_tensor_2d(ctx, src->type, C, K);   // {C, K}
+        ggml_set_name(dst, nm.c_str());
+        model.dw.add(nm, dst);
+    }
+
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    if (!buf) { ggml_free(ctx); throw std::runtime_error("svs: dw bank alloc failed"); }
+
+    for (const auto & nm : names) {
+        ggml_tensor * src = model.w.get(nm);
+        ggml_tensor * dst = model.dw.get(nm);
+        const int64_t K = src->ne[0];
+        const int64_t C = src->ne[2];
+        std::vector<float> s(static_cast<size_t>(K * C));
+        read_as_f32(src, s.data(), K * C);
+        std::vector<float> d(s.size());
+        for (int64_t c = 0; c < C; ++c)
+            for (int64_t k = 0; k < K; ++k)
+                d[static_cast<size_t>(c + k * C)] = s[static_cast<size_t>(k + c * K)];
+        if (dst->type == GGML_TYPE_F16) {
+            std::vector<ggml_fp16_t> h(d.size());
+            ggml_fp32_to_fp16_row(d.data(), h.data(), static_cast<int64_t>(h.size()));
+            ggml_backend_tensor_set(dst, h.data(), 0, h.size() * sizeof(ggml_fp16_t));
+        } else {
+            ggml_backend_tensor_set(dst, d.data(), 0, d.size() * sizeof(float));
+        }
+    }
+
+    model.dw_ctx = ctx;
+    model.dw_buf = buf;
+    std::printf("[svs] dw bank: transposed %zu depthwise kernels to {C, K}\n", names.size());
+    std::fflush(stdout);
+}
 
 void build_modulation_bank(Model & model, ggml_backend_t backend) {
     // 22 layers x 2 projections = 44 blocks of {1024, 1024} weights.

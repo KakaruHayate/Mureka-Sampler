@@ -198,6 +198,7 @@ int main(int argc, char ** argv) {
         const auto t0 = std::chrono::steady_clock::now();
         auto model = svs::load_model(model_path, backend);
         svs::build_modulation_bank(*model, backend);
+        svs::build_dw_bank(*model, backend);
         std::printf("[svs] model loaded in %.1f ms\n",
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 
