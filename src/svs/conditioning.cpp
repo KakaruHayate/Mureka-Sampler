@@ -216,17 +216,13 @@ Score build_score(const Segment & seg, const std::map<std::string, int32_t> & ph
     }
 
     // ---- preprocess ----
-    // The reference computes `int(sum(note_duration) * sr / hop)`. CPython's
-    // builtin sum() uses compensated (Neumaier) summation for floats, which
-    // gives 50.96 where a naive accumulation gives 50.959999999999994 -- one
-    // frame difference. Reproduce the compensated sum exactly.
-    double dur_total = 0.0, comp = 0.0;
-    for (double d : dur) {
-        const double t = dur_total + d;
-        comp += std::abs(dur_total) >= std::abs(d) ? (dur_total - t) + d : (d - t) + dur_total;
-        dur_total = t;
-    }
-    dur_total += comp;
+    // The reference computes `int(sum(note_duration) * sr / hop)`. CPython only gained
+    // compensated summation for sum() on floats in 3.12; the reference runs 3.10, so a
+    // plain left-to-right double accumulation is what has to be reproduced. Getting this
+    // wrong is worth a whole frame: for example/audio/music.json naive gives
+    // 2547.9999999999995 -> 2547 frames, while a compensated sum gives 2548.0 -> 2548.
+    double dur_total = 0.0;
+    for (double d : dur) dur_total += d;
     const int64_t total = static_cast<int64_t>(dur_total * kSampleRate / kHop);
     std::vector<int32_t> mel2note(static_cast<size_t>(total), 0);
 

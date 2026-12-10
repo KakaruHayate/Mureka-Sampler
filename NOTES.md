@@ -920,6 +920,82 @@ perf logger 里首次的 `MUL: 128 µs/次`（warm 是 9 µs）和
 
 ---
 
+## 两个真 bug（iSTFT 裁剪 + 帧数），以及它们为什么一直没被发现
+
+### bug 1：iSTFT 用了 `center=True`，参考是 `padding="same"`
+
+参考的实现（`soulxsinger/models/modules/vocoder.py:168-234`）**不是** `torch.istft`：
+
+```python
+pad         = (win_length - hop_length) // 2      # (1920-480)/2 = 720
+output_size = (T - 1) * hop + win_length
+y = fold(...)[:, 0, 0, pad:-pad]                  # 两端各裁 720  → 长度 T*hop
+```
+
+我们做的是 `torch.istft(center=True)` 的语义：两端各裁 `n_fft/2 = 960`，再额外丢掉一个
+hop。后果有两个：
+
+- **整体位移 240 采样（10 ms）**：960 − 720 = 240。实测互相关 best lag = **239**
+- **尾部少 20 ms**：输出 `(T-1)*hop` 而不是 `T*hop`
+
+修法：`pad = (n_fft - hop)/2`，OLA 缓冲区 `(frames-1)*hop + n_fft`，两端各裁 `pad`，
+不再额外丢 hop。这样输出正好 `T*hop`，并且帧的落点和 mel 前端的 reflect padding
+（同样是 `(nfft-hop)/2`）对齐。
+
+### bug 2：帧数多算一个（补偿求和 vs 朴素累加）
+
+参考算的是 `int(sum(note_duration) * sr / hop)`。**CPython 的 `sum()` 对浮点列表在
+3.12 才改成补偿求和**，3.10 是朴素左到右累加。我们按 3.12 的语义写了补偿求和：
+
+| | music.json | 帧数 |
+|---|---|---|
+| 朴素累加（3.10，参考环境）| 50.959999999999994 | `int(2547.9999999999995)` = **2547** |
+| 补偿求和（3.12+）| 50.96 | `int(2548.0)` = **2548** |
+
+差一整帧。实测受影响：`music.json`、`zh_target.json`、`ref2/target_meta.json`；
+`zh_prompt.json`、`en_target.json`、等长用例恰好一致。
+
+后果：长句会多生成一帧（最后一帧是外推出来的），输出长 20 ms，并且和参考的帧数对不上。
+
+修法：改回朴素累加。这次用**官方 torch 实现直接验证**过：`DataProcessor.process()`
+对 music.json 和 ref2/target_meta.json 都返回 **2547** 帧，端到端 `model.infer` 输出
+**1222560** 采样 —— 与我们修完后完全一致（delta = 0）。
+
+### 为什么两个 bug 一直没被发现
+
+`tools/ref_svs.py` 是我们自己用 torch/numpy 重写的参考实现，**它有同样的两个 bug**：
+`torch.istft(center=True)` 和 `sum()`。所以两边错得一模一样，互相对拍时余弦高达 0.99996
+—— **两个共享 bug 的实现互相验证**，这正是自建参考实现最危险的地方。
+
+修完 `ref_svs.py`（改成 same-padding 的 fold 实现 + 显式朴素累加），并用 **Python 3.10**
+重新生成参考数据（`build/ref2_new/`），现在的对拍才是真的。
+
+### 修完之后的期望值（重要）
+
+| 指标 | 修前（两边共享 bug）| 修后（与官方一致）|
+|---|---|---|
+| target 帧数 | 2548 | **2547**（= 官方）|
+| 输出采样 | 1222560（`(T-1)*hop`）| **1222560**（`T*hop`，T=2547）|
+| reference_mel | 1.00000000 | 1.00000000 |
+| conditioning | 0.99999957 | 0.99999957 |
+| denoise mel（32 步）| 0.9990（带 cache）| **0.999987** |
+| **waveform 余弦** | 0.99996 | **≈0.990** |
+| **log-mel 余弦（相位无关）** | — | **0.998** |
+
+波形余弦从 0.99996 掉到 0.99 **不是退步**，而是指标本身的问题：波形对相位极敏感。
+同一份 mel 上三方对照（官方 torch / `ref_svs.py` / 我们）：
+
+| 对照 | 波形余弦 | log-mel 余弦 |
+|---|---|---|
+| 官方 vs ref_svs（两个独立 torch 实现）| 0.996794 | 0.999460 |
+| 官方 vs 我们 | 0.990537 | **0.997967** |
+| ref_svs vs 我们 | 0.992539 | 0.996339 |
+
+**两个独立 torch 实现自己也只有 0.9968**，所以 0.99 是这类指标在 fp16 下的噪声底，
+不代表缺陷。要判质量请看相位无关的 log-mel（0.998）或 mel 余弦。
+
+---
+
 ## 精度预算：F16 推理到底损失了什么
 
 torch 参考实现推荐 F16 推理。为了回答"我们哪里精度吃亏"，把每处误差量化

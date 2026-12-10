@@ -254,11 +254,16 @@ std::vector<float> Vocos::decode(const std::vector<float> & mel, int64_t frames,
 
     // ---- iSTFT (host) ----
     // head output per frame: [log-mag(961) | phase(961)]
-    // torch.istft(center=True) reflect-pads n_fft/2 on both sides, so the
-    // overlap-add buffer is frames*hop + n_fft long and frame f starts at
-    // f*hop (no extra offset).
+    // The reference ISTFT uses padding="same", not torch.istft's "center":
+    //   pad = (win_length - hop_length)/2                      = 720
+    //   output_size = (frames-1)*hop + win_length
+    //   then trim `pad` from both ends  =>  frames*hop samples
+    // Frame f starts at f*hop in the overlap-add buffer. The mel front end reflects by
+    // the same (nfft-hop)/2, so buffer index `pad` is original sample 0 and trimming
+    // `pad` is what keeps the two aligned.
     const int64_t n = kNFft, hop = kHop;
-    const int64_t total = frames * hop + n;
+    const int64_t pad = (n - hop) / 2;
+    const int64_t total = (frames - 1) * hop + n;
     std::vector<float> audio(static_cast<size_t>(total), 0.0f);
     std::vector<float> win(static_cast<size_t>(n));
     {
@@ -292,12 +297,8 @@ std::vector<float> Vocos::decode(const std::vector<float> & mel, int64_t frames,
     for (size_t i = 0; i < audio.size(); ++i)
         if (env[i] > 1e-8f) audio[i] /= env[i];
 
-    // torch.istft(center=True) trims n_fft/2 on both sides, leaving
-    // frames*hop samples. Vocos then drops one more hop (its mel front end
-    // produced (frames-1) segments), which is what the reference output has.
-    std::vector<float> out(audio.begin() + n / 2, audio.end() - n / 2);
-    if (static_cast<int64_t>(out.size()) >= hop)
-        out.resize(out.size() - static_cast<size_t>(hop));
+    // padding="same": trim `pad` from both ends, which leaves exactly frames*hop.
+    std::vector<float> out(audio.begin() + pad, audio.end() - pad);
     if (std::getenv("SVS_VOCOS_PROF")) {
         const auto ms = [](auto a, auto b) {
             return std::chrono::duration<double, std::milli>(b - a).count();
