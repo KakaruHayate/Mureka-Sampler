@@ -205,4 +205,11 @@ vs torch **2.03×**，显存 4264 MB vs 5911 MB，加载 2.0 s vs 26.1 s。完�
 
 ## License
 
-MIT — 见 [LICENSE](LICENSE)。
+**Mozilla Public License 2.0 (MPL-2.0)** — 见 [LICENSE](LICENSE)。
+
+选 MPL 而不是 MIT 的原因：它是**文件级** copyleft。别人可以把本推理服务链接进任何产品
+（包括闭源产品），但如果**修改了我们这里的文件**，这些修改需要以同样许可开放。
+
+vendored 的第三方组件保留各自许可，见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)：
+ggml（MIT，git submodule）、pocketfft（BSD-3）。`patches/` 下是我们自己的 diff，按
+MPL-2.0 授权；被 patch 的 ggml 文件仍然是 MIT。
