@@ -71,7 +71,13 @@ def merge_phoneme(meta):
 
 
 def preprocess_score(note_duration, phonemes, note_pitch, note_type, phone2idx):
-    duration = sum(note_duration) * SR / HOP
+    # Python's sum() over floats is a plain accumulation up to 3.11 and compensated in
+    # 3.12+, which flips int() by one frame on some inputs. Accumulate explicitly so this
+    # tool always reproduces the reference environment (Python 3.10).
+    dur_total = 0.0
+    for d in note_duration:
+        dur_total += d
+    duration = dur_total * SR / HOP
     mel2note = torch.zeros(int(duration), dtype=torch.long)
     ph_locations = []
     new_phonemes = []
@@ -350,8 +356,20 @@ class Vocos(torch.nn.Module):
         imag = mag * torch.sin(phase)
         spec = torch.complex(real, imag).transpose(1, 2)  # [1, n_bins, frames]
         window = self._get("head.istft.window")
-        audio = torch.istft(spec, N_FFT, hop_length=HOP, win_length=WIN, window=window,
-                            center=True, normalized=False, onesided=True, length=None)
+        # Official ISTFT uses padding="same", not torch.istft's "center":
+        #   pad = (win - hop)//2 ; output_size = (T-1)*hop + win ; trim pad both ends
+        # -> T*hop samples (center=True would give (T-1)*hop, 20 ms short).
+        ifft = torch.fft.irfft(spec, N_FFT, dim=1, norm="backward")
+        ifft = ifft * window[None, :, None]
+        T = spec.shape[-1]
+        pad = (WIN - HOP) // 2
+        out_size = (T - 1) * HOP + WIN
+        y = torch.nn.functional.fold(ifft, output_size=(1, out_size),
+                                     kernel_size=(1, WIN), stride=(1, HOP))[:, 0, 0, pad:-pad]
+        wsq = window.square().expand(1, T, -1).transpose(1, 2)
+        env = torch.nn.functional.fold(wsq, output_size=(1, out_size),
+                                       kernel_size=(1, WIN), stride=(1, HOP)).squeeze()[pad:-pad]
+        audio = (y / env)
         return audio
 
 
