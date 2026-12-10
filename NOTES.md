@@ -671,12 +671,45 @@ Qf16 = coopmat<FLOAT_TYPE, ...>(Q);      // 显式转换，今天 Q_TYPE==float 
 
 **DSP 只占 8%**（iSTFT 38 + spec 16），网络占 88%。所以：
 
-- **VkFFT 不会有帮助**：iSTFT 现在是一次 matmul（18.8 GFLOP，37 ms），换成 FFT 实现
-  理论上更快，但它只占 8%，上限收益 ~30 ms，而且会引入新依赖和非确定性来源。
-- 真正的瓶颈是 **depthwise conv**：`IM2COL 179 ms + MUL_MAT_VEC 168 ms = 347 ms`
-  （484 ms 里的 72%），跑在 **2.9–7.2 GFLOPS**。
+### 稠密 DFT matmul 是 F32 的，这才是真正的大头（已修）
 
-### 根因
+按 graph 逐段拆（`tools/prof_section.py`，每个 `Vulkan Timings:` 一个提交）后才发现，
+vocoder 图里最大的单项其实是 **iSTFT 的稠密 DFT 矩阵乘**：
+
+```
+MUL_MAT f32 m=1920 n=2548 k=1922   73365 us   256 GFLOPS   <- iSTFT
+MUL_MAT f16 m=1024 n=2548 k=4096   3117 us/ea  6.9 TFLOPS   (pwconv2)
+MUL_MAT f16 m=4096 n=2548 k=1024   2951 us/ea  7.2 TFLOPS   (pwconv1)
+```
+
+**这是我之前判断错的一处**：早先为了「F32 对齐」把 `istft_w` 从 F16 改成 F32，当时
+用 `SVS_VOCOS_PROF` 的 `istft` 字段（38 ms）判断「没有代价」——但那个字段只计时 **host 端
+overlap-add**，矩阵乘在 `compute` 里。实际代价是把这个 18.8 GFLOP 的 matmul 从
+~7 TFLOPS 打到 **256 GFLOPS**，多花 71 ms。
+
+改回 F16（`istft_w` 保持 F16）：
+
+| | F32 | F16 |
+|---|---|---|
+| `MUL_MAT m=1920 n=2548 k=1922` | 73365 µs | **2080 µs（35×）** |
+| vocos 图 op 总计（logger 下）| 407 ms | 332 ms |
+
+**精度完全不变**：`waveform 0.99996023` / `vocos_spec 0.99997391`，与 F32 逐位同值。
+所以那次「F32 对齐」没有换来任何精度，只花了 71 ms。
+
+### 所以 VkFFT 不值得
+
+iSTFT 的 DFT 现在 **2.08 ms**，占一次 7.9 s 请求的 **0.026%**。换 VkFFT 最多再省
+~1.5 ms，代价是：新依赖（BSD/Apache，需加 THIRD_PARTY_NOTICES）、要和 ggml-vulkan 共享
+VkDevice/VkBuffer（ggml 没有公开的 buffer getter，得再加一个本地补丁）、以及 FFT 的
+求和顺序改变后要重跑全部对齐验证。**投入产出为负**。
+
+（若当初没修 dtype，73 ms 时 VkFFT 才划算；现在不是。）
+
+### 另一半：depthwise conv 走 im2col + batched matvec（已修）
+
+除 DFT 之外，网络的 72% 花在 **depthwise conv**：
+`IM2COL 179 ms + MUL_MAT_VEC 168 ms = 347 ms`，跑在 **2.9–7.2 GFLOPS**。
 
 `ggml_conv_1d_dw` 在 ggml.c 里被降级成 `ggml_im2col` + `ggml_mul_mat`，而
 ggml-vulkan **没有原生 depthwise kernel**（vulkan-shaders 里没有任何 conv shader；
@@ -701,6 +734,11 @@ for k in 0..K-1:
 以 K 为 stride 交错，单个 tap 不是连续切片。所以加载时把所有 34 个
 `*.dwconv.weight`（30 vocos + 4 preflow）转置成 `{C, K}`（tap-major），存在
 `Model::dw` 里（`build_dw_bank`），和 `build_modulation_bank` 同一个模式。
+
+### 累加用 in-place
+
+`dwconv_direct` 里的 6 次累加用 `ggml_add_inplace`（部分和只被下一个 tap 消费），
+省掉每次 tap 一整遍 {T, C} 的写+读。数值不变。
 
 ### 结果
 

@@ -38,7 +38,10 @@ inline ggml_tensor * dwconv_direct(ggml_context * ctx, ggml_tensor * wT,
         ggml_tensor * wk = ggml_reshape_2d(
             ctx, ggml_view_1d(ctx, wT, C, static_cast<size_t>(k) * C * wT->nb[0]), 1, C);
         ggml_tensor * term = ggml_mul(ctx, xk, wk);                       // broadcasts over T
-        y = y ? ggml_add(ctx, y, term) : term;
+        // Accumulate in place: the partial sum is consumed only by the next tap, so
+        // aliasing it saves one full write+read of a {T, C} tensor per tap. The terms
+        // are the same size (no broadcasting on this side), which in-place requires.
+        y = y ? ggml_add_inplace(ctx, y, term) : term;
     }
     return y;
 }
