@@ -1,9 +1,16 @@
 # Third-party notices
 
 Mureka-Sampler's own source code is licensed under the Mozilla Public License, v. 2.0
-(see `LICENSE`). The components below are third-party works vendored in this repository;
-each keeps its own license, and MPL-2.0 permits distributing them together as a Larger
-Work (MPL-2.0 §3.3). Files we did not author are not relicensed by us.
+(see `LICENSE`, which is the unmodified canonical MPL-2.0 text).
+
+    Copyright (c) 2026 Kakaru
+
+The copyright notice lives in the SPDX header of every file we author rather than in
+`LICENSE`, so that the license text stays byte-identical to the upstream template.
+
+The components below are third-party works vendored in this repository; each keeps its
+own license, and MPL-2.0 permits distributing them together as a Larger Work
+(MPL-2.0 §3.3). Files we did not author are not relicensed by us.
 
 | component | path | license |
 |---|---|---|
