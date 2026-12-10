@@ -1,0 +1,152 @@
+# SPDX-License-Identifier: MPL-2.0
+# Copyright (c) 2026 Kakaru
+# This Source Code Form is subject to the terms of the Mozilla Public License,
+# v. 2.0. If a copy of the MPL was not distributed with this file, You can
+# obtain one at https://mozilla.org/MPL/2.0/.
+#
+# Build + contract CI.
+#
+# Scope is deliberately what a clean machine can actually verify: the code has to
+# compile against the pinned ggml, the ggml patches have to apply, and the contract
+# self-test has to pass. It does NOT run inference -- the model is 1.4 GB and not in
+# the repository, and the runners have no GPU, so any synthesis test would be
+# meaningless. Synthesis parity stays a local, documented procedure (NOTES.md).
+name: ci
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Vulkan SDK
+        uses: jakoch/install-vulkan-sdk-action@v1
+        with:
+          vulkan_version: 1.4.304.0
+          install_runtime: true
+          cache: true
+
+      - name: Apply ggml patches
+        shell: pwsh
+        run: |
+          python tools/apply_ggml_patches.py
+          # The rope patch is a ~4.7x kernel speedup; verify it landed rather than
+          # trusting the script's exit code.
+          $rope = "third_party/ggml/src/ggml-vulkan/vulkan-shaders/rope_head.glsl"
+          if (-not (Select-String -Path $rope -Pattern "local_size_x = 32" -Quiet)) {
+            throw "rope patch not applied"
+          }
+
+      - name: Configure
+        shell: pwsh
+        run: |
+          cmake -S . -B build/ci -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_C_COMPILER=cl `
+            -DCMAKE_CXX_COMPILER=cl
+
+      - name: Build
+        shell: pwsh
+        run: cmake --build build/ci --config Release -j 4
+
+      - name: Contract self-test
+        shell: pwsh
+        run: |
+          # selftest exercises the frame-count regression, json, wav io and the C ABI.
+          # It needs no weights and no GPU.
+          $env:PATH = "$PWD/build/ci;$env:PATH"
+          ./build/ci/svs_selftest.exe
+
+      - name: ABI smoke (dlopen the shared library)
+        shell: pwsh
+        run: |
+          python - <<'PY'
+          import ctypes, json, os, sys
+          lib = os.path.abspath("build/ci/svs_capi.dll")
+          if not os.path.exists(lib):
+              sys.exit("svs_capi.dll not built")
+          dll = ctypes.CDLL(lib)
+          dll.svs_abi_version.restype = ctypes.c_uint32
+          assert dll.svs_abi_version() == 1, dll.svs_abi_version()
+          dll.svs_manifest.restype = ctypes.c_void_p
+          dll.svs_free_string.argtypes = [ctypes.c_void_p]
+          p = dll.svs_manifest()
+          mf = ctypes.string_at(p)
+          dll.svs_free_string(p)
+          m = json.loads(mf)
+          assert m["api"] == "svs/v1", m
+          assert m["abi_version"] == 1, m
+          print("abi ok:", m["api"], m["capabilities"])
+          PY
+
+      - name: CLI and service start up
+        shell: pwsh
+        run: |
+          $env:PATH = "$PWD/build/ci;$env:PATH"
+          # Neither can load a model here, but both must fail with a clear message
+          # rather than crash or hang.
+          ./build/ci/svs_cli.exe --help 2>&1 | Out-String | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "svs_cli --help failed" }
+          $out = ./build/ci/svs_serve.exe --help 2>&1 | Out-String
+          Write-Host $out
+          if ($LASTEXITCODE -ne 0) { throw "svs_serve --help failed" }
+
+      - name: ctest
+        shell: pwsh
+        working-directory: build/ci
+        run: ctest --output-on-failure
+
+  license-headers:
+    # Guards the relicensing: every file we author must carry the SPDX tag.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check SPDX headers
+        run: |
+          python3 - <<'PY'
+          import os, sys
+          exts = (".cpp", ".h", ".hpp", ".py")
+          missing = []
+          for root in ("src", "tools", "bench", "tests", "include"):
+              for dp, _, fns in os.walk(root):
+                  if "__pycache__" in dp:
+                      continue
+                  for fn in fns:
+                      if not fn.endswith(exts):
+                          continue
+                      p = os.path.join(dp, fn)
+                      head = open(p, encoding="utf-8", errors="replace").read(600)
+                      if "SPDX-License-Identifier: MPL-2.0" not in head:
+                          missing.append(p)
+          if missing:
+              print("missing SPDX header:")
+              for p in missing:
+                  print("  " + p)
+              sys.exit(1)
+          print("all authored files carry SPDX-License-Identifier: MPL-2.0")
+          PY
+
+  patch-applies:
+    # The vendored ggml is patched; make sure the patch still applies to the pinned
+    # submodule revision, so a submodule bump cannot silently drop the rope fix.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Dry-run the patches
+        run: |
+          set -e
+          for p in patches/*.patch; do
+            echo "checking $p"
+            git -C third_party/ggml apply --check "$p"
+          done
+          echo "all patches apply cleanly"

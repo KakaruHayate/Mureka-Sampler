@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MPL-2.0
+﻿# SPDX-License-Identifier: MPL-2.0
 # Copyright (c) 2026 Kakaru
 # This Source Code Form is subject to the terms of the Mozilla Public License,
 # v. 2.0. If a copy of the MPL was not distributed with this file, You can
@@ -38,13 +38,57 @@ endif()
 
 add_subdirectory("${GGML_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/ggml" EXCLUDE_FROM_ALL)
 
-add_executable(svs_cli
-    src/svs/main.cpp
+# ---------------------------------------------------------------------------
+# svs_core: everything the CLI and the service share. Keeping this a plain static
+# library is what lets the C ABI and the one-shot CLI be built from the same code.
+# ---------------------------------------------------------------------------
+add_library(svs_core STATIC
     src/svs/model.cpp
     src/svs/conditioning.cpp
     src/svs/conditioner.cpp
     src/svs/dit.cpp
     src/svs/vocos.cpp
+    src/svs/pipeline.cpp
+    src/svs/wavio.cpp
+    src/svs/json.cpp
 )
-target_link_libraries(svs_cli PRIVATE ggml)
-target_include_directories(svs_cli PRIVATE src third_party/pocketfft)
+target_link_libraries(svs_core PUBLIC ggml)
+target_include_directories(svs_core PUBLIC src include third_party/pocketfft)
+
+# ---------------------------------------------------------------------------
+# svs_cli: the one-shot command line tool (parity harness + batch use).
+# ---------------------------------------------------------------------------
+add_executable(svs_cli src/svs/main.cpp)
+target_link_libraries(svs_cli PRIVATE svs_core)
+
+# ---------------------------------------------------------------------------
+# svs_capi: the stable C ABI (docs/API.md section 1). JSON in / JSON out, so the
+# exported function set is the only thing that has to stay fixed.
+# ---------------------------------------------------------------------------
+add_library(svs_capi SHARED src/svs/capi.cpp)
+target_link_libraries(svs_capi PRIVATE svs_core)
+target_include_directories(svs_capi PUBLIC include)
+set_target_properties(svs_capi PROPERTIES
+    WINDOWS_EXPORT_ALL_SYMBOLS OFF
+    C_VISIBILITY_PRESET hidden
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON)
+
+# ---------------------------------------------------------------------------
+# svs_serve: resident HTTP/JSON service on top of the C ABI.
+# ---------------------------------------------------------------------------
+add_executable(svs_serve src/svs/serve_main.cpp src/svs/httpd.cpp)
+target_link_libraries(svs_serve PRIVATE svs_capi svs_core)
+if(WIN32)
+    target_link_libraries(svs_serve PRIVATE ws2_32)
+endif()
+
+# ---------------------------------------------------------------------------
+# Smoke test: a build-time-checked contract test that needs no model weights.
+# ---------------------------------------------------------------------------
+add_executable(svs_selftest tests/selftest.cpp)
+target_link_libraries(svs_selftest PRIVATE svs_capi svs_core)
+target_include_directories(svs_selftest PRIVATE src/svs src include third_party/pocketfft)
+
+enable_testing()
+add_test(NAME selftest COMMAND svs_selftest)
