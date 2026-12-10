@@ -32,34 +32,44 @@
 
 | | PyTorch fp16 | ggml 无 cache | ggml + DBCache |
 |---|---|---|---|
-| 模型加载 | **26.10 s** | **2.04 s** | **2.04 s** |
-| 后端初始化 | —（含在上行）| 0.90 s | 0.89 s |
-| 单次推理（稳态）| 30.22 s | 16.79 s | **8.40 s** |
-| 端到端（含加载）| 56.45 s | 20.07 s | **11.59 s** |
-| **实时倍率（含加载）** | **1.09×** | **3.07×** | **5.32×** |
-| **实时倍率（稳态）** | **2.03×** | **3.67×** | **7.34×** |
-| RTF（含加载 / 稳态）| 0.916 / 0.492 | 0.326 / 0.272 | **0.188 / 0.136** |
-| **显存峰值** | **5911 MB** | **4005 MB** | **4264 MB** |
+| 模型加载 | **26.10 s** | **2.17 s** | **2.17 s** |
+| 后端初始化 | —（含在上行）| 0.87 s | 0.87 s |
+| 单次推理（稳态）| 30.22 s | 15.09 s | **8.02 s** |
+| 端到端（含加载）| 56.45 s | 18.03 s | **11.37 s** |
+| **实时倍率（含加载）** | **1.09×** | **3.42×** | **5.28×** |
+| **实时倍率（稳态）** | **2.03×** | **4.04×** | **7.68×** |
+| RTF（含加载 / 稳态）| 0.916 / 0.492 | 0.292 / 0.247 | **0.189 / 0.130** |
+| **显存峰值** | **5911 MB** | **4353 MB** | **4690 MB** |
 | cache 命中率 | — | — | **59.4%**（13 full / 19 cached）|
 
-稳态 = 服务常驻、模型只加载一次后的每请求耗时（用户实际部署形态）。
+> denoise 在各次运行间有 13.8–16.0 s 的波动（这台机器持续负载会降频），
+> 上表取中位数。`vocoder` 一列的改善（484 → 266 ms）来自 depthwise conv 重写，
+> 与波动无关。
 
 ## 分阶段耗时（毫秒，中位数）
 
 | 阶段 | PyTorch fp16 | ggml 无 cache | ggml + DBCache |
 |---|---|---|---|
 | 文本/音素预处理 | 128 | 2 | 2 |
-| mel（prompt）| 2 | 30 | 30 |
-| conditioning | 22 | 158 | 153 |
-| **DiT denoise（32 步）** | **29979** | **16024** | **7586** |
-| vocoder | 87 | 484 | 457 |
-| 单次合计 | 30218 | 16798 | 8228 |
+| mel（prompt）| 2 | 29 | 29 |
+| conditioning | 22 | 115 | 114 |
+| **DiT denoise（32 步）** | **29979** | **14084** | **7499** |
+| vocoder | 87 | 266 | 295 |
+| 单次合计 | 30218 | 14496 | 7939 |
 
 两条关键比值：
 
-- **DiT denoise**：ggml 比 torch 快 **1.87×**（无 cache）/ **3.95×**（有 cache）
-- **模型加载**：ggml(GGUF) 比 torch 快 **12.8×**（2.04 s vs 26.10 s）
-- **vocoder**：torch 比 ggml 快 **5.6×**（87 ms vs 484 ms）← ggml 侧唯一的劣势项
+- **DiT denoise**：ggml 比 torch 快 **2.13×**（无 cache）/ **4.00×**（有 cache）
+- **模型加载**：ggml(GGUF) 比 torch 快 **12.0×**（2.17 s vs 26.10 s）
+- **vocoder**：torch 仍快 3.1×（87 ms vs 266 ms），但差距已从 5.6× 收窄
+
+### conditioning 的 115 ms 是什么
+
+conditioning = 3 个 embedding 查表 + preflow（4 个 ConvNeXtV2 块）+ expand_states +
+f0 encoder。它**不是真的慢**：同一形状在进程内重复调用只要 **12 ms/次**（比 torch 的
+22 ms 还快）。benchmark 里的 115 ms 主要是**首次 shader 编译**——CLI 每次都是冷进程，
+而 Vulkan 的 pipeline 是按 (op, dtype, shape-config) 懒创建的。常驻服务下每个形状只付一次。
+
 
 ## 输出
 
@@ -119,7 +129,7 @@ TaylorSeer 的一阶外推（cached 步的残差复用是误差源，而不是�
 
 ## 结论
 
-1. **ggml/Vulkan 全面胜出**：稳态 7.34× 实时 vs torch 2.03×（快 3.6×），显存少 28%，加载快 12.8×。
-2. **DBCache 是最大增量**：DiT 16.02 → 7.59 s（2.11×），命中率 59.4%，代价是 mel 余弦 0.99948。
-3. **vocoder 是 ggml 侧唯一短板**：484 ms vs torch 87 ms，差 5.6×。绝对量只占稳态的 5.5%，但若要再压时间，这块比 DiT 更值得看（DiT 已经 12–13 TFLOPS，vocoder 主要是 ConvTranspose/col2im 路径）。
-4. PyTorch 的 denoise 慢主要不是算力问题：32 步 × cfg2 × 22 层 ≈ 2 万+次 eager kernel launch，单次 ~0.9 s 里相当部分是调度开销；ggml 一次 graph upload 提交整个 step。
+1. **ggml/Vulkan 全面胜出**：稳态 7.68× 实时 vs torch 2.03×（快 3.8×），显存少 21%，加载快 12×。
+2. **DBCache 是最大增量**：DiT 14.08 → 7.50 s（1.88×），命中率 59.4%，代价是 mel 余弦 0.99948（听感相关见下一节）。
+3. **vocoder 已从 5.6× 劣势收窄到 3.1×**：靠把 depthwise conv 从 `im2col + batched matvec` 改成移位乘加（`src/svs/dwconv.h`），compute 598 → 278 ms。torch 仍然更快是因为 cudnn 的 conv 有原生 depthwise kernel，而 ggml-vulkan 没有。
+4. PyTorch 的 denoise 慢主要不是算力问题：32 步 × cfg2 × 22 层 ≈ 2 万+次 eager kernel launch；ggml 一次 graph upload 提交整个 step。

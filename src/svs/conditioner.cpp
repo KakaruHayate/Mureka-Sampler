@@ -6,6 +6,8 @@
 // the per-step DiT graph.
 #include "conditioning.h"
 
+#include "dwconv.h"
+
 #include "ggml-backend.h"
 
 #include <algorithm>
@@ -25,11 +27,11 @@ ggml_tensor * convnext_block(ggml_context * ctx, ggml_tensor * x, const Model & 
                              ggml_tensor ** dbg_dw = nullptr, ggml_tensor ** dbg_ln = nullptr) {
     ggml_tensor * residual = x;
 
-    // depthwise conv: ggml_conv_1d does NOT support groups, so use
-    // ggml_conv_1d_dw, which expects kernel {K, 1, C} and input {T, C}.
+    // depthwise conv over the note axis; input {T, C}, kernel {K, 1, C}
     ggml_tensor * xt = ggml_cont(ctx, ggml_transpose(ctx, x));           // {T, C}
-    ggml_tensor * w  = m.w.get(p + ".dwconv.weight");                   // {7, 1, C}
-    ggml_tensor * y  = ggml_conv_1d_dw(ctx, w, xt, 1, 3, 1);             // {T, C}
+    // Direct shift-MAC instead of im2col + batched mat-vec; see dwconv.h. Uses the
+    // tap-major {C, K} table rather than the stored {K, 1, C} kernel.
+    ggml_tensor * y  = dwconv_direct(ctx, m.dw.get(p + ".dwconv.weight"), xt, 3);  // {T, C}
     ggml_tensor * b  = m.w.get(p + ".dwconv.bias");                     // {C}
     y = ggml_add(ctx, y, ggml_reshape_2d(ctx, b, 1, C));
     y = ggml_cont(ctx, ggml_transpose(ctx, y));                          // {C, T}

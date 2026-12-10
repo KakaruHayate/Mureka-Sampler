@@ -1,6 +1,8 @@
 // SoulX-Singer SVS runtime -- Vocos vocoder.
 #include "vocos.h"
 
+#include "dwconv.h"
+
 #include "ggml-backend.h"
 
 #include <chrono>
@@ -25,7 +27,8 @@ ggml_tensor * convnext_block(ggml_context * ctx, ggml_tensor * x, const Model & 
                              ggml_tensor ** dbg_dw = nullptr, ggml_tensor ** dbg_ln = nullptr) {
     ggml_tensor * residual = x;
     ggml_tensor * xt = ggml_cont(ctx, ggml_transpose(ctx, x));             // {T, C}
-    ggml_tensor * y  = ggml_conv_1d_dw(ctx, m.w.get(p + ".dwconv.weight"), xt, 1, 3, 1);
+    // Direct shift-MAC instead of im2col + batched mat-vec; see dwconv.h.
+    ggml_tensor * y  = dwconv_direct(ctx, m.dw.get(p + ".dwconv.weight"), xt, 3);
     y = ggml_add(ctx, y, ggml_reshape_2d(ctx, m.w.get(p + ".dwconv.bias"), 1, C));
     y = ggml_cont(ctx, ggml_transpose(ctx, y));                             // {C, T}
     if (dbg_dw) { *dbg_dw = ggml_cont(ctx, y); ggml_set_output(*dbg_dw); }

@@ -658,6 +658,102 @@ Qf16 = coopmat<FLOAT_TYPE, ...>(Q);      // 显式转换，今天 Q_TYPE==float 
 
 ---
 
+## vocoder 慢在哪：网络，不是 DSP（以及 dwconv 重写）
+
+拆 `SVS_VOCOS_PROF` 的四段（32 步流程、2548 帧）：
+
+| 段 | 之前 | 之后 |
+|---|---|---|
+| build（iSTFT 矩阵，一次性）| 21–26 ms | 21–26 ms |
+| **compute（网络）** | **598 ms** | **278 ms** |
+| spec_get | 16 ms | 16 ms |
+| iSTFT（overlap-add）| 38 ms | 37 ms |
+
+**DSP 只占 8%**（iSTFT 38 + spec 16），网络占 88%。所以：
+
+- **VkFFT 不会有帮助**：iSTFT 现在是一次 matmul（18.8 GFLOP，37 ms），换成 FFT 实现
+  理论上更快，但它只占 8%，上限收益 ~30 ms，而且会引入新依赖和非确定性来源。
+- 真正的瓶颈是 **depthwise conv**：`IM2COL 179 ms + MUL_MAT_VEC 168 ms = 347 ms`
+  （484 ms 里的 72%），跑在 **2.9–7.2 GFLOPS**。
+
+### 根因
+
+`ggml_conv_1d_dw` 在 ggml.c 里被降级成 `ggml_im2col` + `ggml_mul_mat`，而
+ggml-vulkan **没有原生 depthwise kernel**（vulkan-shaders 里没有任何 conv shader；
+CONV_2D / CONV_TRANSPOSE_* 也只是用 im2col 拼出来）。于是每个 depthwise conv 都变成
+「把激活按 7 个 tap 物化一遍 + 每通道一次 batched mat-vec」。
+
+### 改法（照 gsv.cpp 的 ConvNeXtV2）
+
+gsv.cpp 对同样的结构用的是手工移位乘加（`gsv_dit.cpp:249-257`）：concat 做零填充，
+然后 K 个移位视图 × K 个 tap 相乘求和。已移植到 `src/svs/dwconv.h::dwconv_direct`：
+
+```cpp
+z  = scale(cont(view(x, pad, C, nb1, 0)), 0.0f);          // 由真实数据派生零
+xp = concat(concat(z, x, 0), z, 0);                       // {T + 2*pad, C}
+for k in 0..K-1:
+    xk = view_2d(xp, T, C, xp->nb[1], k * xp->nb[0]);     // 第 k 个移位窗口
+    wk = reshape_2d(view_1d(wT, C, k*C*wT->nb[0]), 1, C); // 第 k 个 tap
+    y  = (y ? add(y, mul(xk, wk)) : mul(xk, wk));
+```
+
+唯一需要的派生权重：dwconv kernel 的存储布局是 `{K, 1, C}`，同一通道的 C 个 tap
+以 K 为 stride 交错，单个 tap 不是连续切片。所以加载时把所有 34 个
+`*.dwconv.weight`（30 vocos + 4 preflow）转置成 `{C, K}`（tap-major），存在
+`Model::dw` 里（`build_dw_bank`），和 `build_modulation_bank` 同一个模式。
+
+### 结果
+
+| | 之前 | 之后 |
+|---|---|---|
+| IM2COL | 179 ms | **0（消失）** |
+| MUL_MAT_VEC | 168 ms | **0（消失）** |
+| vocos compute | 598 ms | **278 ms（2.15×）** |
+| vocos 端到端 | 484 ms | **266–295 ms** |
+| torch 对比 | 5.6× 慢 | **3.1× 慢** |
+
+数值**不变**（移位乘加的求和顺序不同，反而略好）：
+`conditioning 0.99999957`、`vocos_spec 0.99997391`、`waveform 0.99996023`
+（之前 0.99992430，max_abs 0.192 → 0.107）、等长 velocity
+`0.99999827 / 0.99999863`。
+
+### 关于 ConvTranspose1d（gsv.cpp 的 hifigan）
+
+查过 gsv.cpp 的 HiFiGAN：它用 **subpixel 卷积**（`gsv_vocoder_ggml.cpp:70-89`）实现
+ConvTranspose1d —— 把 ConvTranspose 权重转成 Conv1d 的 `[M, Cin, Cout*stride]` 一次
+算完，再 `reshape(L, cout, stride) + permute + cont` 交织成 `[L*s, cout]`。这个技巧本身
+是对的，但**我们的 vocoder 没有 ConvTranspose1d**：结构是 `embed conv_1d` → 30 个
+ConvNeXt block（dwconv）→ `head.out` matmul → GPU iSTFT。升采样由 iSTFT 完成，没有
+转置卷积。所以那条经验只能留作参考（若将来换成 HiFiGAN 系声码器，照这个思路做）。
+
+---
+
+## conditioning 的 115 ms 是编译，不是计算
+
+conditioning = 3 个 embedding 查表 + preflow（4 个 ConvNeXtV2 块）+ expand_states +
+f0 encoder。benchmark 里它显示 158 ms（torch 22 ms），看起来很不合理。拆开看：
+
+| 项 | 耗时 |
+|---|---|
+| GPU kernel 合计（warm）| **7.8 ms** |
+| 建图（ggml_init + graph + gallocr）| 5.4 ms |
+| 上传 / 下载 | < 4 ms |
+| **进程内同形状重复调用 `run()`** | **12 ms/次**（六次：12.3 / 11.5 / 12.0 / 15.5 / 11.2 / 12.3）|
+
+也就是说**稳态只要 12 ms，比 torch 的 22 ms 还快**。首次那 ~90 ms 是 **shader 编译**：
+Vulkan pipeline 按 (op, dtype, shape-config) 懒创建，而 CLI 每次都是冷进程。证据是
+perf logger 里首次的 `MUL: 128 µs/次`（warm 是 9 µs）和
+`MUL_MAT m=1024 n=70 k=512: 4162 µs`（17.6 GFLOPS，warm 后 434 GFLOPS）。
+
+含义：
+
+- **常驻服务**下每个形状只付一次 ≈ 90 ms，之后每次 12 ms。
+- 形状每请求都变（note 数 / 帧数不同）时会反复付。想彻底解决要么预热常见形状，
+  要么减少算子种类（当前的 132 个节点里有 24 MUL + 23 ADD + 17 CONT 来自 GRN/残差，
+  已被 dwconv 重写削掉一部分）。
+
+---
+
 ## 精度预算：F16 推理到底损失了什么
 
 torch 参考实现推荐 F16 推理。为了回答"我们哪里精度吃亏"，把每处误差量化
