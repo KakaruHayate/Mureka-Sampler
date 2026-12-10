@@ -76,11 +76,38 @@ f0 encoder。它**不是真的慢**：同一形状在进程内重复调用只要
 | compute（网络）| ~215 ms |
 | build（iSTFT 矩阵，一次性）| 21–26 ms |
 | iSTFT overlap-add（host）| 38 ms |
-| spec_get | 16 ms |
 
-网络里 173 ms 是 30 层的 `pwconv1/pwconv2`（**1.28 TFLOP**，7.3 TFLOPS），~48 ms 是
-depthwise conv 的移位乘加。**DSP（iSTFT）只占 8%**，稠密 DFT 矩阵乘修好 dtype 后
-只剩 2.08 ms，所以 VkFFT 这类替换没有意义——详见 NOTES。
+网络里约 **123 ms** 是 30 层的 `pwconv1/pwconv2`（**1.28 TFLOP**，10.4 TFLOPS），
+其余约 90 ms 是 depthwise conv 的移位乘加和逐元素算子。**DSP（iSTFT）只占 8%**，
+稠密 DFT 矩阵乘修好 dtype 后只剩 2.08 ms，所以 VkFFT 这类替换没有意义——详见 NOTES。
+
+> 注意这台机器的时钟 ramp 很强：只跑 2 步时同一个 vocoder 要 432 ms，跑满 32 步
+> （GPU 已经升到高功耗状态）只要 280 ms。上表用的是满载值。
+
+## ggml 上游版本对比（结论：没有收益）
+
+我们 pin 在 `30bf8685`（v0.19.0），上游 master 已经领先 **1301 个 commit**。用
+`bench/mm_bench`（独立 matmul 微基准，可分别链接任意 ggml 树，跑我们的真实 shape）
+交替测量：
+
+| shape | 上游 master | 我们 pin 的 |
+|---|---|---|
+| vocos pwconv1 k=1024 m=4096 n=2548 | 10867 | 10920 |
+| vocos pwconv2 k=4096 m=1024 n=2548 | 9526 | 9723 |
+| DiT down_proj k=1024 m=4096 n=2869 | 10537 | 10672 |
+| DiT o_proj k=1024 m=1024 n=5417 | 8530 | 9636 |
+| DiT gate_up k=1024 m=8192 n=5417 | 11734 | 11894 |
+| square k=4096 m=4096 n=4096 | 14697 | 13291 |
+
+（GFLOPS，第二轮 40 次平均）
+
+**差异全部落在 ±10% 噪声内，没有系统性优势。** 第一轮曾看到「上游快 8–15%」，
+反转测试顺序后就消失了——那是暖机顺序造成的假象（后跑的一方 GPU 已经热起来）。
+升级 1301 个 commit 换不到 matmul 性能，还要重打 rope 补丁、处理 API 变动，不值得。
+
+两张表放在一起能看出真正的天花板：ggml 在这张卡上做 F16 matmul 就是 **10–14 TFLOPS**，
+而 cuBLAS 约 **20 TFLOPS**（按 torch 87 ms 完成同样 1.28 TFLOP 推算）。这个差距是
+ggml-vulkan 在 Turing 上的 tiling 特性，**上游没有解决**，不是升级能拿到的。
 
 
 
