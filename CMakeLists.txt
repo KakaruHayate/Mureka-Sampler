@@ -16,7 +16,9 @@ if(NOT EXISTS "${GGML_DIR}/CMakeLists.txt")
     message(FATAL_ERROR "ggml source not found at ${GGML_DIR}")
 endif()
 
-set(GGML_VULKAN      ON  CACHE BOOL "" FORCE)
+# Vulkan is the shipping backend but must be switchable off: the contract self-test
+# needs no backend at all, so a GPU-less CI box can still build and verify the code.
+set(GGML_VULKAN      ON  CACHE BOOL "Build the Vulkan backend")
 set(GGML_NATIVE      OFF CACHE BOOL "" FORCE)
 set(GGML_BACKEND_DL  OFF CACHE BOOL "" FORCE)
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
@@ -27,7 +29,7 @@ set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 # it the Vulkan rope shader uses 32 of 256 threads per workgroup. The build still
 # works, it is just ~4.7x slower in that kernel, so warn instead of failing.
 set(_rope_glsl "${GGML_DIR}/src/ggml-vulkan/vulkan-shaders/rope_head.glsl")
-if(EXISTS "${_rope_glsl}")
+if(GGML_VULKAN AND EXISTS "${_rope_glsl}")
     file(READ "${_rope_glsl}" _rope_src)
     if(NOT _rope_src MATCHES "local_size_x = 32")
         message(WARNING

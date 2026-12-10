@@ -155,10 +155,62 @@ bool has_flag(int argc, char ** argv, const char * key) {
     return false;
 }
 
+void usage() {
+    std::printf(
+        "svs_cli -- one-shot SoulX-Singer DiT + vocoder inference\n"
+        "\n"
+        "required:\n"
+        "  --model <path>          GGUF model\n"
+        "  --phoneset <path>       phone_set.json\n"
+        "  --prompt-meta <path>    prompt metadata json\n"
+        "  --target-meta <path>    target metadata json\n"
+        "  --prompt-wav <path>     prompt audio, 24 kHz mono WAV\n"
+        "\n"
+        "runtime:\n"
+        "  --backend <name>        ggml backend device (default Vulkan0)\n"
+        "  --stage mel|preflow|velocity|full   (default full)\n"
+        "  --steps <n>             sampler steps (default 32)\n"
+        "  --cfg <x>               CFG strength, <=0 disables (default 3)\n"
+        "  --control score|melody  (default score)\n"
+        "  --shift <semis>         pitch shift (default 0)\n"
+        "  --skip-steps <n>        skip the first n model calls (measured harmful)\n"
+        "  --noise <path>          raw or .npy f32 noise [frames,128], for exact repro\n"
+        "  --mel-in <path>         skip sampling and vocode this mel\n"
+        "  --out <path>            output WAV (default out.wav)\n"
+        "  --out-mel <path>        also write the generated mel as raw f32\n"
+        "\n"
+        "acceleration:\n"
+        "  --cache                 enable DBCache FnB0 + TaylorSeer(1)\n"
+        "  --cache-fn <n>          cached blocks (default 2)\n"
+        "  --cache-warmup <n>      full steps before caching (default 4)\n"
+        "  --cache-threshold <x>   residual threshold (default 0.15)\n"
+        "  --cache-max-cont <n>    max consecutive cached steps (default 12)\n"
+        "  --cache-downsample <n>  keep 1; 4 makes decisions unstable\n"
+        "  --cache-max-accum <x>   drift cap, 0 disables (default 0.10)\n"
+        "  --uncond-reuse <0|1|2>  reuse/extrapolate the negative branch (default 0)\n"
+        "\n"
+        "debug / parity:\n"
+        "  --ref-dir <dir>         compare stages against reference dumps\n"
+        "  --explicit-attn         explicit attention instead of flash attention\n"
+        "  --fused-attn            fused 2T flash attention (slower, A/B only)\n"
+        "  --no-f16-attn           keep attention k/v in F32\n"
+        "  --no-coopmat2           disable coopmat2 entirely (bit-reproducible, slow)\n"
+        "\n"
+        "There is also a resident service (svs_serve) and a C ABI (svs_capi);\n"
+        "see docs/API.md.\n");
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    // Handle introspection before touching any required argument, so CI and users can
+    // query the tool without a 1.4 GB model present.
+    if (has_flag(argc, argv, "--help") || has_flag(argc, argv, "-h")) { usage(); return 0; }
+    if (has_flag(argc, argv, "--version")) {
+        std::printf("svs_cli 0.1 (svs/v1, ABI 1)\n");
+        return 0;
+    }
     try {
         const std::string model_path = arg(argc, argv, "--model");
         const std::string phoneset   = arg(argc, argv, "--phoneset");
