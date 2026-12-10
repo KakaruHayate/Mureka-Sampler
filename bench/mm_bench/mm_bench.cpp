@@ -34,13 +34,16 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
-    // vocos pwconv1/pwconv2 (n = mel frames), DiT down_proj / o_proj / gate_up
+    // Exact shapes the runtime feeds to mul_mat (A is the F16 weight {k, m}, B the F32
+    // activation {k, n}). n = T + L = 2547 + 2868 = 5415 for the DiT, and the mel frame
+    // count for the vocoder. Keep these in sync with a fresh GGML_VK_PERF_LOGGER dump.
     const Shape shapes[] = {
-        {"vocos pwconv1   k=1024 m=4096 n=2548", 1024, 4096, 2548},
-        {"vocos pwconv2   k=4096 m=1024 n=2548", 4096, 1024, 2548},
-        {"DiT down_proj   k=1024 m=4096 n=2869", 1024, 4096, 2869},
-        {"DiT o_proj      k=1024 m=1024 n=5417", 1024, 1024, 5417},
-        {"DiT gate_up     k=1024 m=8192 n=5417", 1024, 8192, 5417},
+        {"DiT qkv         k=1024 m=3072 n=5415", 1024, 3072, 5415},
+        {"DiT o_proj      k=1024 m=1024 n=5415", 1024, 1024, 5415},
+        {"DiT gate_up     k=1024 m=8192 n=5415", 1024, 8192, 5415},
+        {"DiT down_proj   k=4096 m=1024 n=5415", 4096, 1024, 5415},
+        {"vocos pwconv1   k=1024 m=4096 n=2547", 1024, 4096, 2547},
+        {"vocos pwconv2   k=4096 m=1024 n=2547", 4096, 1024, 2547},
         {"square ref      k=4096 m=4096 n=4096", 4096, 4096, 4096},
     };
 

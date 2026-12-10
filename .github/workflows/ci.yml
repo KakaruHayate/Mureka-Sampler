@@ -148,18 +148,25 @@ jobs:
         run: python3 tools/check_paths.py
 
   patch-applies:
-    # The vendored ggml is patched; make sure the patch still applies to the pinned
-    # submodule revision, so a submodule bump cannot silently drop the rope fix.
+    # The vendored ggml is patched; make sure the patches still apply to the pinned
+    # submodule revision, so a submodule bump cannot silently drop them.
+    #
+    # Patches are applied in order and then re-checked, not dry-run one by one: later
+    # patches are written against the state left by earlier ones, so an independent
+    # `git apply --check` on a pristine tree reports a false conflict.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-      - name: Dry-run the patches
+      - name: Apply and verify patches
         run: |
           set -eu
-          for p in "$PWD"/patches/*.patch; do
-            echo "checking $(basename "$p")"
-            git -C third_party/ggml apply --check "$p"
-          done
-          echo "all patches apply cleanly"
+          python3 tools/apply_ggml_patches.py
+          python3 tools/apply_ggml_patches.py --check
+          # Explicit markers: a silent no-op must not pass.
+          grep -q "local_size_x = 32" \
+            third_party/ggml/src/ggml-vulkan/vulkan-shaders/rope_head.glsl
+          grep -q "GGML_VK_FORCE_MATMUL_SIZE" \
+            third_party/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+          echo "patches applied and verified"
