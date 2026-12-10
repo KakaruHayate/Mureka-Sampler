@@ -6,6 +6,10 @@
 // SoulX-Singer SVS runtime -- score parsing, mel frontend, conditioning.
 #pragma once
 
+#include <cstdint>
+#include <map>
+#include <string>
+#include <vector>
 #include "model.h"
 
 namespace svs {

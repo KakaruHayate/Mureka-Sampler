@@ -6,6 +6,9 @@
 // SoulX-Singer SVS runtime -- Vocos vocoder (30 ConvNeXt blocks + iSTFT head).
 #pragma once
 
+#include <cstdint>
+#include <memory>
+#include <vector>
 #include "model.h"
 
 namespace svs {

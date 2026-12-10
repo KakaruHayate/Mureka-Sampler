@@ -15,6 +15,7 @@
 //   * WAV round-trip, mono downmix and resampling
 //   * JSON parse/dump semantics the API relies on
 //   * the C ABI surface: version, manifest, and failure being reported as JSON
+#include <cstdint>
 #include "conditioning.h"
 #include "json.h"
 #include "svs_capi.h"

@@ -19,6 +19,7 @@
 // contiguous slice [k*C, (k+1)*C).
 #pragma once
 
+#include <cstdint>
 #include "ggml.h"
 
 namespace svs {

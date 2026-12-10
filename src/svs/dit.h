@@ -15,6 +15,10 @@
 //   * Bn = 0 for DBCache, so the cached path is Fn + residual reuse + head.
 #pragma once
 
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
 #include "conditioning.h"
 #include "model.h"
 

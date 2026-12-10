@@ -18,6 +18,10 @@
 //     ONCE in prepare(), stored in cond_proj, never rebuilt per step.
 //   * timestep embedding + per-layer AdaRMSNorm scales depend on t and are
 //     recomputed each step (small: 1024-dim vectors).
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
 #include "dit.h"
 
 #include "ggml-backend.h"

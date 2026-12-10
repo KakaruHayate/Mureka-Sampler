@@ -4,6 +4,12 @@
 // v. 2.0. If a copy of the MPL was not distributed with this file, You can
 // obtain one at https://mozilla.org/MPL/2.0/.
 // SoulX-Singer SVS runtime -- score parsing, mel frontend, conditioning.
+#include <cstdint>
+#include <cstdlib>
+#include <map>
+#include <string>
+#include <utility>
+#include <vector>
 #include "conditioning.h"
 
 #include "pocketfft_hdronly.h"
