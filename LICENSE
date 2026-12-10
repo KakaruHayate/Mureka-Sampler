@@ -287,7 +287,7 @@ prior to termination shall survive termination.
 *  Contributor, or anyone who distributes Covered Software as          *
 *  permitted above, be liable to You for any direct, indirect,         *
 *  special, incidental, or consequential damages of any character      *
-*  including, without limitation, damages for lost profits, loss of     *
+*  including, without limitation, damages for lost profits, loss of    *
 *  goodwill, work stoppage, computer failure or malfunction, or any    *
 *  and all other commercial damages or losses, even if such party      *
 *  shall have been informed of the possibility of such damages. This   *
@@ -371,11 +371,3 @@ Exhibit B - "Incompatible With Secondary Licenses" Notice
 
   This Source Code Form is "Incompatible With Secondary Licenses", as
   defined by the Mozilla Public License, v. 2.0.
-
-------------------------------------------------------------------------
-
-Copyright (c) 2026 Kakaru
-
-Mureka-Sampler source code is subject to the terms of the Mozilla Public
-License, v. 2.0. Third-party components vendored in this repository keep
-their own licenses; see THIRD_PARTY_NOTICES.md.
