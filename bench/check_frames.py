@@ -1,3 +1,8 @@
+# SPDX-License-Identifier: MPL-2.0
+# Copyright (c) 2026 Kakaru
+# This Source Code Form is subject to the terms of the Mozilla Public License,
+# v. 2.0. If a copy of the MPL was not distributed with this file, You can
+# obtain one at https://mozilla.org/MPL/2.0/.
 """Print the reference's frame counts so the 2547-vs-2548 question is settled by data.
 
 Hooks CFMDecoder.reverse_diffusion and records cond/prompt shapes plus the returned

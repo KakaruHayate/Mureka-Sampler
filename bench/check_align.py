@@ -1,3 +1,8 @@
+# SPDX-License-Identifier: MPL-2.0
+# Copyright (c) 2026 Kakaru
+# This Source Code Form is subject to the terms of the Mozilla Public License,
+# v. 2.0. If a copy of the MPL was not distributed with this file, You can
+# obtain one at https://mozilla.org/MPL/2.0/.
 """Measure the true sample offset between our iSTFT and the reference vocoder.
 
 Same mel into both vocoders, then FFT cross-correlation (not the broken slice scan used

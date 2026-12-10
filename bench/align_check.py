@@ -1,3 +1,8 @@
+# SPDX-License-Identifier: MPL-2.0
+# Copyright (c) 2026 Kakaru
+# This Source Code Form is subject to the terms of the Mozilla Public License,
+# v. 2.0. If a copy of the MPL was not distributed with this file, You can
+# obtain one at https://mozilla.org/MPL/2.0/.
 """Sanity + lag-aligned comparison for the same-mel vocoder check.
 
 Our vocoder emits one frame fewer for the same input (T-1 vs T frames), so a plain

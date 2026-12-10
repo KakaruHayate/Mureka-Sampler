@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 Kakaru
+// This Source Code Form is subject to the terms of the Mozilla Public License,
+// v. 2.0. If a copy of the MPL was not distributed with this file, You can
+// obtain one at https://mozilla.org/MPL/2.0/.
 // VkFFT capability check for OUR workload: batched inverse real FFT, n = 1920, batch =
 // 2548 (the vocoder's iSTFT). Standalone: brings up its own Vulkan context so nothing
 // from ggml is involved, which measures VkFFT itself rather than an integration.

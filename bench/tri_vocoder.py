@@ -1,3 +1,8 @@
+# SPDX-License-Identifier: MPL-2.0
+# Copyright (c) 2026 Kakaru
+# This Source Code Form is subject to the terms of the Mozilla Public License,
+# v. 2.0. If a copy of the MPL was not distributed with this file, You can
+# obtain one at https://mozilla.org/MPL/2.0/.
 """Three-way vocoder check on ONE mel, to settle where the 0.98 comes from.
 
 Legs: official torch Vocoder, tools/ref_svs.py Vocos, our ggml runtime ('--mel-in').

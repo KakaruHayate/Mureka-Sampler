@@ -1,3 +1,8 @@
+# SPDX-License-Identifier: MPL-2.0
+# Copyright (c) 2026 Kakaru
+# This Source Code Form is subject to the terms of the Mozilla Public License,
+# v. 2.0. If a copy of the MPL was not distributed with this file, You can
+# obtain one at https://mozilla.org/MPL/2.0/.
 """Does gsv.cpp's skip-first-step trick help? Compare skip 0/1 with cache on and off.
 
 Baseline is skip=0 without cache. All runs share the tianchi prompt + music target and

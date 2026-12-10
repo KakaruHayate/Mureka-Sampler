@@ -1,3 +1,8 @@
+# SPDX-License-Identifier: MPL-2.0
+# Copyright (c) 2026 Kakaru
+# This Source Code Form is subject to the terms of the Mozilla Public License,
+# v. 2.0. If a copy of the MPL was not distributed with this file, You can
+# obtain one at https://mozilla.org/MPL/2.0/.
 """End-to-end check after the two fixes: our pipeline vs the reference, no stale dumps.
 
 ref2/conditioning.npy (2869 rows) and ref2/mel.npy (2548 frames) were produced while the

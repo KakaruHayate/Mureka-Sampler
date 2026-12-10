@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 Kakaru
+// This Source Code Form is subject to the terms of the Mozilla Public License,
+// v. 2.0. If a copy of the MPL was not distributed with this file, You can
+// obtain one at https://mozilla.org/MPL/2.0/.
 // Direct 1-D depthwise convolution for {T, C} activations (time on ne0).
 //
 // ggml lowers ggml_conv_1d_dw to im2col + mul_mat, and the Vulkan backend has no

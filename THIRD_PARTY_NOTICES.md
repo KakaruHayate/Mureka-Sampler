@@ -1,5 +1,20 @@
 # Third-party notices
 
+Mureka-Sampler's own source code is licensed under the Mozilla Public License, v. 2.0
+(see `LICENSE`). The components below are third-party works vendored in this repository;
+each keeps its own license, and MPL-2.0 permits distributing them together as a Larger
+Work (MPL-2.0 §3.3). Files we did not author are not relicensed by us.
+
+| component | path | license |
+|---|---|---|
+| ggml | `third_party/ggml/` (git submodule) | MIT |
+| pocketfft | `third_party/pocketfft/` | BSD-3-Clause |
+| local ggml patches | `patches/*.patch` | MPL-2.0 (they are our own diffs; the patched ggml files remain MIT) |
+
+Not vendored, only referenced by optional benchmark tooling under `bench/` (not part of
+the build): VkFFT and the SoulX-Singer reference implementation, each fetched separately
+by the user under its own terms.
+
 ## ggml
 
 `third_party/ggml/` is a git submodule of [ggml](https://github.com/ggml-org/ggml),
