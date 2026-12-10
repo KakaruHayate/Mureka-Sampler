@@ -697,14 +697,44 @@ overlap-add**，矩阵乘在 `compute` 里。实际代价是把这个 18.8 GFLOP
 **精度完全不变**：`waveform 0.99996023` / `vocos_spec 0.99997391`，与 F32 逐位同值。
 所以那次「F32 对齐」没有换来任何精度，只花了 71 ms。
 
-### 所以 VkFFT 不值得
+### VkFFT 到底什么水平（已实测）
 
-iSTFT 的 DFT 现在 **2.08 ms**，占一次 7.9 s 请求的 **0.026%**。换 VkFFT 最多再省
-~1.5 ms，代价是：新依赖（BSD/Apache，需加 THIRD_PARTY_NOTICES）、要和 ggml-vulkan 共享
-VkDevice/VkBuffer（ggml 没有公开的 buffer getter，得再加一个本地补丁）、以及 FFT 的
-求和顺序改变后要重跑全部对齐验证。**投入产出为负**。
+不靠推算，直接测：`bench/vkfft_bench` 自带 Vulkan 上下文（不碰 ggml），跑我们真实的
+负载 —— c2r（实数逆 FFT）n=1920、batch=2548、f32。构建要用 VkFFT **v1.2.31**（v1.3.3+
+换成了 plan-based API，`VkFFTAppend` 已移除），Vulkan 后端在运行时通过 glslang 编译
+shader，所以要链 SDK 里的 glslang + SPIRV-Tools。
 
-（若当初没修 dtype，73 ms 时 VkFFT 才划算；现在不是。）
+| | 耗时 | 有效带宽 |
+|---|---|---|
+| **VkFFT v1.2.31** | **0.288 / 0.305 / 0.309 / 0.321 ms** | 122–136 GB/s（39.2 MB 流量）|
+| 我们（稠密 IDFT matmul，F16）| 2.080 ms | — |
+| 差值 | **VkFFT 快 6.5–7.2×** | |
+
+**VkFFT 确实是好东西**，比我们的稠密矩阵快 7 倍，而且已经是内存带宽级别（39.2 MB 的
+纯读写，136 GB/s 对这张卡算合理）。
+
+### 但结论仍然是不值得接
+
+关键不是倍数，是**绝对量**：
+
+| | 耗时 | 占一次 7.9 s 请求 |
+|---|---|---|
+| 我们现在的 iSTFT DFT | 2.080 ms | 0.0263% |
+| VkFFT | 0.288 ms | 0.0036% |
+| **能省下的** | **1.79 ms** | **0.0227%** |
+
+省 1.8 ms，属于测量噪声级别。而接入成本是：
+
+1. **依赖**：VkFFT + glslang 运行时编译（我们的构建里现在没有 glslang 依赖）
+2. **buffer 互操作**：要和 ggml-vulkan 共享 VkDevice/VkBuffer，ggml 没有公开的 buffer
+   getter，得再加一个本地补丁（像 rope 那个一样）
+3. **重验**：FFT 的求和顺序和稠密矩阵不同，所有对拍数字要重跑
+
+反过来说，**这个结论完全是「修了 dtype」换来的**：如果 iSTFT 还是 F32（73.4 ms），
+VkFFT 能省 73.1 ms，占请求的 0.93% —— 那也谈不上决定性，但至少不是噪声。
+
+所以：保留 `bench/vkfft_bench` 作为可复查的依据。如果将来 vocoder 变了（更大的
+n_fft、或者换成更重的 iSTFT 路径），重新跑这个基准就能立刻知道要不要接。
 
 ### 另一半：depthwise conv 走 im2col + batched matvec（已修）
 
