@@ -11,13 +11,16 @@ Key rows:
 Also reports a mel-domain (spectral) cosine, since waveform cosine is phase-sensitive
 for a generative vocoder.
 """
+import os
 import numpy as np
 import soundfile as sf
 import torch
 
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
 
 def load(name):
-    d, sr = sf.read(r"J:\mureka-sampler\build\bench\%s.wav" % name, dtype="float32")
+    d, sr = sf.read(os.path.join(ROOT, "build", "bench", "%s.wav") % name, dtype="float32")
     return d
 
 

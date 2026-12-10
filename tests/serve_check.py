@@ -28,7 +28,7 @@ import time
 import urllib.error
 import urllib.request
 
-ROOT = r"J:\mureka-sampler"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def call(base, method, path, body=None, timeout=1800):

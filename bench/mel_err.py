@@ -9,9 +9,12 @@ The cached path measurably quiets the output (waveform rms 0.077 vs 0.092 throug
 the reference vocoder). A uniform scale would point at a missing normalisation in
 the cached path; per-frame spikes would point at the TaylorSeer extrapolation.
 """
+import os
 import numpy as np
 
-OUT = r"J:\mureka-sampler\build\bench"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+OUT = os.path.join(ROOT, "build", "bench")
 T, N = 2548, 128
 
 on = np.fromfile(OUT + r"\mel_on.f32", dtype=np.float32).reshape(T, N)

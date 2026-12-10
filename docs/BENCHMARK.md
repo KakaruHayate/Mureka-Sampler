@@ -2,13 +2,24 @@
 
 同一份官方 example 上，PyTorch(fp16) 与 ggml/Vulkan 两个实现的端到端对比。
 
+> **数据的时间点**：主机级测量（加载、denoise、vocoder、显存、实时倍率）取自
+> `7f2ec3a` 之前的版本，也就是「两个真 bug」修复之前。那两个 bug
+> （iSTFT 用了 `center` 而非 `padding="same"`；mel2note 帧数多算一帧）不改变计算量
+> 的量级——帧数只差 1/2548 = 0.04%——所以这里的耗时与显存结论仍然成立。
+> 受影响的是**输出本身**：修复后 target 从 2548 帧变成 2547 帧，且 240 采样对齐与尾部
+> 20 ms 修正了。凡是受影响的条目都在下面就地标注。
+>
+> 用例口径也不止一种：本文主机级表格用官方 `zh_prompt`（518 帧 prompt）；
+> DBCache 那一节用 `tianchi_000.wav` 片段（321 帧 prompt），因为那条 house rule 要求
+> `prompt_frames == target_frames`。两者不可直接互比。
+
 ## 环境
 
 | | |
 |---|---|
 | GPU | NVIDIA GeForce RTX 2070 (Turing, sm75), 8192 MiB, driver 630.20 |
 | CPU | 32 逻辑核 |
-| PyTorch 侧 | torch 2.12.1+cu130 / transformers 4.41.2 / python 3.10（conda env `diffsinger`，另建 `--system-site-packages` venv 叠 `transformers==4.41.2`，未改动原环境）|
+| PyTorch 侧 | torch 2.12.1+cu130 / transformers 4.41.2 / python 3.10（独立 venv 叠加固定版本的 transformers，未改动原环境）|
 | ggml 侧 | ggml v0.19.0 (`30bf8685`, 带 `patches/0001` rope 补丁) / Vulkan backend / 模型 `svs-f16.guq.gguf`（F16 权重 + F32 mel 滤波器组）|
 
 ## 用例
@@ -16,7 +27,7 @@
 直接使用仓库自带的官方 example（`example/infer.sh` 的配置）：
 
 - prompt: `example/audio/zh_prompt.mp3` + `zh_prompt.json`（10.37 s，518 帧）
-- target: `example/audio/music.json`（51.00 s，2548 帧）
+- target: `example/audio/music.json`（51.00 s；当前实现生成 **2547 帧**，本文测量时为修复前的 2548 帧）
 - `control=score`，`n_steps=32`，`cfg=3`，`--auto_shift`
 - 两侧都用 fp16 推理
 
@@ -60,7 +71,8 @@
 - **DiT denoise**：ggml 比 torch 快 **1.91×**（无 cache）/ **4.05×**（有 cache）
 - **模型加载**：ggml(GGUF) 比 torch 快 **12.0×**（2.17 s vs 26.10 s）
 - **vocoder**：torch 仍快 3.2×（87 ms vs 280 ms）；差距已从 5.6× 收窄到 3.2×，
-  剩下的全部是 matmul 效率（ggml 7.3 TFLOPS vs cuBLAS ~14.7）
+  剩下的全部是 matmul 效率（隔离测量：ggml **10.4** TFLOPS vs cuBLAS **≈28**。
+  早期引用的 7.3 / 14.7 分别被 `GGML_VK_PERF_LOGGER` 的提交开销和 profiler 口径低估了，见下文）
 
 ### conditioning 的 100 ms 是什么
 
@@ -92,12 +104,14 @@ f0 encoder。它**不是真的慢**：同一形状在进程内重复调用只要
 
 | shape | 上游 master | 我们 pin 的 |
 |---|---|---|
-| vocos pwconv1 k=1024 m=4096 n=2548 | 10867 | 10920 |
-| vocos pwconv2 k=4096 m=1024 n=2548 | 9526 | 9723 |
+| vocos pwconv1 k=1024 m=4096 n=2548\* | 10867 | 10920 |
+| vocos pwconv2 k=4096 m=1024 n=2548\* | 9526 | 9723 |
 | DiT down_proj k=1024 m=4096 n=2869 | 10537 | 10672 |
 | DiT o_proj k=1024 m=1024 n=5417 | 8530 | 9636 |
 | DiT gate_up k=1024 m=8192 n=5417 | 11734 | 11894 |
 | square k=4096 m=4096 n=4096 | 14697 | 13291 |
+
+\* 这些 shape 里的 `n=2548` 是修复前的帧数；现在是 2547，差 0.04%，不影响结论。
 
 （GFLOPS，第二轮 40 次平均）
 
@@ -182,20 +196,19 @@ ggml-vulkan 在 Turing 上的 tiling 特性，**上游没有解决**，不是升
 尾部少 20 ms、末帧是外推的额外帧。修完之后值得重新听一遍再定 `accum`。）
 
 即：**几乎每一帧都在偏（最差通道约 13–20% of std），不是少数 glitch，也不随时间漂移**。
-这就是听感差异的来源——`mel cosine 0.9995` 在数值上很好，但在归一化 log-mel 域
-5% 的宽带误差经声码器合成后是可听的。
+这个形态本身仍然成立，但由它推出的「所以一定可听」**不成立**——见上一节的修正：
+判据应当是相位无关的 log-mel 余弦（`accum=0.10` 时 0.9984），而不是波形余弦。
 
-**要更好的听感就下调 DBCache 保守度**（NOTES 的前沿表）：`--cache-max-accum 0.05`
-→ 50% 命中、mel cosine 0.99990（误差再小 5 倍）；`0.10`（当前默认）→ 59.4% / 0.99948。
-两层之间的量级差别与这里的听感判断应当在同一档上；若 0.05 仍有差异，下一步该查
-TaylorSeer 的一阶外推（cached 步的残差复用是误差源，而不是阈值本身）。
+**想更保守就下调 `--cache-max-accum`**：`0.05` → 50% 命中、感知余弦 0.9992；
+`0.10`（当前默认）→ 59.4% / 0.9984。若 0.05 仍不满意，下一步该查 TaylorSeer 的一阶
+外推（cached 步的残差复用是误差源，而不是阈值本身）。
 
 
 
 ## 结论
 
 1. **ggml/Vulkan 全面胜出**：稳态 7.92× 实时 vs torch 2.03×（快 3.9×），显存少 24%，加载快 12×。
-2. **DBCache 是最大增量**：DiT 15.68 → 7.40 s（2.12×），命中率 59.4%，代价是 mel 余弦 0.99948（听感相关见下一节）。
+2. **DBCache 是最大增量**：DiT 15.68 → 7.40 s（2.12×），命中率 59.4%，代价是 mel 余弦 0.99942、相位无关的感知余弦 0.9984（判据见「修正后的 DBCache 指标」）。
 3. **vocoder 已从 5.6× 劣势收窄到 3.2×**：靠把 depthwise conv 从 `im2col + batched matvec`
    改成移位乘加（`src/svs/dwconv.h`），compute 598 → 278 ms。
 4. **DiT 赢在结构，vocoder 输在算力**——两者不是同一件事，详见下节。
