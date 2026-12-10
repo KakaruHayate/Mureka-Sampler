@@ -23,6 +23,7 @@
 - 性能剖析（4 步累计）· attention：为什么占 47.5% · RoPE：为什么慢
 - vocoder 慢在哪：网络，不是 DSP（以及 dwconv 重写）· conditioning 的 115 ms 是编译
 - 启动开销剖析（以及为什么 pipeline 缓存没用）· 计算图审计（当前还剩什么）
+- **M3 评估：Vulkan kernel 级优化还剩多少**
 
 **优化（已完成 / 已否决）**
 
@@ -1922,6 +1923,78 @@ audio.cpp 的 `dit.cpp:479-481` 把它编进每步的图，但 32 步中完全�
 - timestep embedding（依赖 t）
 - 各层 AdaRMSNorm scale 的应用（依赖 t）
 - Fn / Mn / Bn block（依赖 xt）
+
+---
+
+## M3 评估：Vulkan kernel 级优化还剩多少
+
+用 `GGML_VK_PERF_LOGGER=1` 跑 8 步（**必须跑够步数**，单步时 GPU 还在低时钟，绝对值会高 7–8 倍），
+按算子类聚合。32 步稳态下 denoise 约 **455 ms/步**（`T+L=5415`，F16，无 cache）：
+
+| 算子类 | ms/步 | 占比 | 说明 |
+|---|---|---|---|
+| **MUL_MAT** | **343.2** | **73.2%** | 全部是线性层（qkv/o_proj/gate_up/down_proj）|
+| **FLASH_ATTN_EXT** | **58.6** | **12.5%** | 已融合 |
+| GLU | 16.4 | 3.5% | swiglu 的逐元素部分 |
+| ADD | 14.1 | 3.0% | 残差 |
+| MUL | 9.3 | 2.0% | |
+| RMS_NORM | 6.1 | 1.3% | |
+| ROPE | 6.0 | 1.3% | 打完 workgroup 补丁后已很小 |
+| CPY | 5.3 | 1.1% | lane 布局拷贝 |
+| CONCAT | 5.2 | 1.1% | 同上 |
+| 其余 | ~1.5 | 0.3% | SILU/GELU/CONT/NORM… |
+
+算子总时长 468.5 与 wall 454.9 基本吻合（logger 对小算子有约 3% 的固定开销）。
+
+### 各类的实际效率（稳态，实测 GFLOPS）
+
+| shape | 用途 | GFLOPS |
+|---|---|---|
+| m=3072 n=5415 k=1024 | qkv | 13 276 |
+| m=1024 n=5415 k=1024 | o_proj | ~12 300 |
+| m=8192 n=5415 k=1024 | gate_up | 13 401 |
+| m=1024 n=5415 k=4096 | down_proj | 13 745 |
+| FA（1.33 TFLOP / 58.6 ms）| attention | **≈22 700** |
+
+Turing FP16-in/FP32-accumulate 峰值约 **29.9 TFLOPS**（RTX 2070），cuBLAS 实测约 28。
+
+所以：
+
+- **线性层只跑到峰值的 45%** → 理论余量 **2.1×**。这是 M3 唯一的实质标的。
+- **attention 已经到 76%** → 余量很小，不值得再动。
+- **非 matmul 共约 14%**，且都是带宽受限（GLU 实测约 177 GB/s，而 2070 峰值 ~448 GB/s）。
+  融合/向量化最多拿走其中一半，即 **4–7%**。
+
+### 排序后的选项
+
+| 优先 | 项 | 预期收益 | 代价/风险 |
+|---|---|---|---|
+| 1 | ggml Vulkan matmul 的 tiling/shader 调优（Turing 非 coopmat 路径）| denoise **1.5–1.9×** | 要动 `third_party/ggml` 的 `mul_mm.comp` 与 `ggml_vk_guess_matmul_pipeline`，成为**上游贡献**而非本项目改动 |
+| 2 | 融合非 matmul（GLU/RMS_NORM/残差/ROPE 进 matmul epilogue 或打包成宽 kernel）| 4–7% | ggml 没有通用 epilogue 融合，需自己加算子或 fork |
+| 3 | 消掉 CPY/CONCAT（2.2%）| ~2% | 要重做 lane 布局，牵动 CFG 融合与 DBCache 图变体 |
+| 4 | vocoder（295 ms）| 占带 cache 请求的 **3.7%** | **低价值**，除非 vocoder 变成瓶颈 |
+
+### 结论
+
+`M3 = Vulkan kernel 级优化` 这个名字有误导性：**约 80% 的可得收益在 ggml 上游的
+matmul shader，而不是本项目自己的 kernel**。本项目范围内能确定拿下的只有 3（~2%）和
+1 的一部分（如果只调 shader 选择启发式而不改 shader 本体）。
+
+对照一下性价比：DBCache 用调参拿到 **2.1×**，而 matmul 要从 45% 打到 90% 才能拿到 2.1×
+——前者已经做完，后者是上游工作量级。
+
+另外，启动开销（backend init 1.0 s + 模型加载 2.2 s）不属于 M3，但对一次性进程来说
+比任何 kernel 优化都显著；常驻服务已经各付一次。
+
+复现：
+
+```powershell
+$env:GGML_VK_PERF_LOGGER='1'
+build/svs/svs_cli.exe --model models/svs-f16.gguf --phoneset <dir>/phone_set.json `
+  --prompt-meta <dir>/prompt_meta.json --target-meta <dir>/target_meta.json `
+  --prompt-wav <dir>/prompt_24k.wav --backend Vulkan0 --stage full --steps 8 --cfg 3 --out out.wav
+python tools/prof_by_op.py build/prof8.log --steps 8
+```
 
 ---
 
