@@ -6,11 +6,29 @@
 #
 # Build + contract CI.
 #
-# Scope is deliberately what a clean machine can actually verify: the code has to
-# compile against the pinned ggml, the ggml patches have to apply, and the contract
-# self-test has to pass. It does NOT run inference -- the model is 1.4 GB and not in
-# the repository, and the runners have no GPU, so any synthesis test would be
-# meaningless. Synthesis parity stays a local, documented procedure (NOTES.md).
+# Scope is deliberately what a clean machine can actually verify: the code compiles
+# against the pinned ggml, the ggml patches apply, and the contract self-test passes.
+# It does NOT run inference -- the model is 1.4 GB, is not in the repository, and the
+# runners have no GPU, so a synthesis test would prove nothing. Synthesis parity stays
+# a local, documented procedure (NOTES.md).
+#
+# Two build jobs on purpose:
+#   build-linux   Vulkan OFF. Fast, no SDK, no GPU, and the only job that is a hard
+#                 gate. Also the only place the code is compiled by GCC/Clang, which
+#                 matters because development so far happened on Windows only.
+#   build-windows Vulkan ON. Verifies the shipping configuration really compiles and
+#                 that the Vulkan SDK + shader toolchain are wired up.
+#
+# Notes on robustness, learned the hard way:
+#   * Use the default MSVC generator, not Ninja+cl. On windows-latest `cl` is not on
+#     PATH outside a developer prompt, so `-G Ninja -DCMAKE_CXX_COMPILER=cl` fails at
+#     configure time.
+#   * No bash heredocs. Those steps run under pwsh, where `python - <<EOF` is not valid;
+#     checks that need code live in tests/*.py so they also run locally.
+#   * `git -C dir apply` resolves relative patch paths inside `dir`, so the patch dry-run
+#     passes absolute paths.
+#   * Tool paths are located with Get-ChildItem -Recurse, so the jobs work for both
+#     single-config (Ninja: build/ci) and multi-config (MSVC: build/ci/Release) layouts.
 name: ci
 
 on:
@@ -20,6 +38,39 @@ on:
   workflow_dispatch:
 
 jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Apply ggml patches
+        run: python3 tools/apply_ggml_patches.py
+
+      - name: Configure (Vulkan off)
+        run: cmake -S . -B build/ci -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=OFF
+
+      - name: Build
+        run: cmake --build build/ci -j 4
+
+      - name: Contract self-test (no weights, no GPU)
+        run: ./build/ci/svs_selftest
+
+      - name: C ABI smoke (dlopen the shared library)
+        run: python3 tests/abi_smoke.py --lib build/ci/libsvs_capi.so
+
+      - name: Tools answer --help without a model
+        run: |
+          set -eu
+          ./build/ci/svs_cli --help > /dev/null
+          ./build/ci/svs_serve --help > /dev/null
+          echo "both tools answered --help"
+
+      - name: ctest
+        working-directory: build/ci
+        run: ctest --output-on-failure
+
   build-windows:
     runs-on: windows-latest
     steps:
@@ -30,79 +81,58 @@ jobs:
       - name: Install Vulkan SDK
         uses: jakoch/install-vulkan-sdk-action@v1
         with:
-          vulkan_version: 1.4.304.0
-          install_runtime: true
           cache: true
 
       - name: Apply ggml patches
         shell: pwsh
         run: |
           python tools/apply_ggml_patches.py
-          # The rope patch is a ~4.7x kernel speedup; verify it landed rather than
-          # trusting the script's exit code.
+          # The rope patch is a ~4.7x kernel speedup and CMake only warns when it is
+          # missing, so assert it actually landed.
           $rope = "third_party/ggml/src/ggml-vulkan/vulkan-shaders/rope_head.glsl"
           if (-not (Select-String -Path $rope -Pattern "local_size_x = 32" -Quiet)) {
             throw "rope patch not applied"
           }
+          Write-Host "rope patch verified"
 
-      - name: Configure
+      - name: Configure (Vulkan on, default MSVC generator)
         shell: pwsh
         run: |
-          cmake -S . -B build/ci -G Ninja `
-            -DCMAKE_BUILD_TYPE=Release `
-            -DCMAKE_C_COMPILER=cl `
-            -DCMAKE_CXX_COMPILER=cl
+          cmake -S . -B build/ci
+          if ($LASTEXITCODE -ne 0) { throw "configure failed" }
 
       - name: Build
         shell: pwsh
-        run: cmake --build build/ci --config Release -j 4
+        run: |
+          cmake --build build/ci --config Release -j 4
+          if ($LASTEXITCODE -ne 0) { throw "build failed" }
 
       - name: Contract self-test
         shell: pwsh
         run: |
-          # selftest exercises the frame-count regression, json, wav io and the C ABI.
-          # It needs no weights and no GPU.
-          $env:PATH = "$PWD/build/ci;$env:PATH"
-          ./build/ci/svs_selftest.exe
+          $exe = Get-ChildItem -Path build/ci -Recurse -Filter svs_selftest.exe | Select-Object -First 1
+          if (-not $exe) { throw "svs_selftest.exe not built" }
+          & $exe.FullName
+          if ($LASTEXITCODE -ne 0) { throw "selftest failed" }
 
-      - name: ABI smoke (dlopen the shared library)
+      - name: C ABI smoke
         shell: pwsh
         run: |
-          python - <<'PY'
-          import ctypes, json, os, sys
-          lib = os.path.abspath("build/ci/svs_capi.dll")
-          if not os.path.exists(lib):
-              sys.exit("svs_capi.dll not built")
-          dll = ctypes.CDLL(lib)
-          dll.svs_abi_version.restype = ctypes.c_uint32
-          assert dll.svs_abi_version() == 1, dll.svs_abi_version()
-          dll.svs_manifest.restype = ctypes.c_void_p
-          dll.svs_free_string.argtypes = [ctypes.c_void_p]
-          p = dll.svs_manifest()
-          mf = ctypes.string_at(p)
-          dll.svs_free_string(p)
-          m = json.loads(mf)
-          assert m["api"] == "svs/v1", m
-          assert m["abi_version"] == 1, m
-          print("abi ok:", m["api"], m["capabilities"])
-          PY
+          $lib = Get-ChildItem -Path build/ci -Recurse -Filter svs_capi.dll | Select-Object -First 1
+          if (-not $lib) { throw "svs_capi.dll not built" }
+          python tests/abi_smoke.py --lib $lib.FullName
+          if ($LASTEXITCODE -ne 0) { throw "abi smoke failed" }
 
-      - name: CLI and service start up
+      - name: Tools answer --help without a model
         shell: pwsh
         run: |
-          $env:PATH = "$PWD/build/ci;$env:PATH"
-          # Neither can load a model here, but both must fail with a clear message
-          # rather than crash or hang.
-          ./build/ci/svs_cli.exe --help 2>&1 | Out-String | Write-Host
-          if ($LASTEXITCODE -ne 0) { throw "svs_cli --help failed" }
-          $out = ./build/ci/svs_serve.exe --help 2>&1 | Out-String
-          Write-Host $out
-          if ($LASTEXITCODE -ne 0) { throw "svs_serve --help failed" }
-
-      - name: ctest
-        shell: pwsh
-        working-directory: build/ci
-        run: ctest --output-on-failure
+          foreach ($name in @("svs_cli", "svs_serve")) {
+            $exe = Get-ChildItem -Path build/ci -Recurse -Filter "$name.exe" | Select-Object -First 1
+            if (-not $exe) { throw "$name.exe not built" }
+            & $exe.FullName --help | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "$name --help exited $LASTEXITCODE" }
+            Write-Host "$name --help ok"
+          }
 
   license-headers:
     # Guards the relicensing: every file we author must carry the SPDX tag.
@@ -110,29 +140,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Check SPDX headers
-        run: |
-          python3 - <<'PY'
-          import os, sys
-          exts = (".cpp", ".h", ".hpp", ".py")
-          missing = []
-          for root in ("src", "tools", "bench", "tests", "include"):
-              for dp, _, fns in os.walk(root):
-                  if "__pycache__" in dp:
-                      continue
-                  for fn in fns:
-                      if not fn.endswith(exts):
-                          continue
-                      p = os.path.join(dp, fn)
-                      head = open(p, encoding="utf-8", errors="replace").read(600)
-                      if "SPDX-License-Identifier: MPL-2.0" not in head:
-                          missing.append(p)
-          if missing:
-              print("missing SPDX header:")
-              for p in missing:
-                  print("  " + p)
-              sys.exit(1)
-          print("all authored files carry SPDX-License-Identifier: MPL-2.0")
-          PY
+        run: python3 tools/check_spdx.py
 
   patch-applies:
     # The vendored ggml is patched; make sure the patch still applies to the pinned
@@ -144,9 +152,9 @@ jobs:
           submodules: recursive
       - name: Dry-run the patches
         run: |
-          set -e
-          for p in patches/*.patch; do
-            echo "checking $p"
+          set -eu
+          for p in "$PWD"/patches/*.patch; do
+            echo "checking $(basename "$p")"
             git -C third_party/ggml apply --check "$p"
           done
           echo "all patches apply cleanly"

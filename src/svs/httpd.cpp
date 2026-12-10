@@ -5,7 +5,9 @@
 // obtain one at https://mozilla.org/MPL/2.0/.
 #include "httpd.h"
 
+#include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
