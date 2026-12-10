@@ -755,6 +755,67 @@ for k in 0..K-1:
 （之前 0.99992430，max_abs 0.192 → 0.107）、等长 velocity
 `0.99999827 / 0.99999863`。
 
+### 为什么 DiT 比 torch 快 4×，vocoder 却慢 3.2×？
+
+这一点一开始很容易误判成「vocoder 的 matmul 效率有问题」。实测两边后结论相反：
+**ggml 的 matmul 效率在 DiT 和 vocoder 里是同一水平，差异全部来自 torch 一侧的结构性浪费。**
+
+**ggml 侧（app 内实测，稳态）**
+
+| 网络 | shape | TFLOPS |
+|---|---|---|
+| DiT qkv | m=3072 n=5614 k=1024 | 11289 |
+| DiT o_proj | m=1024 n=5614 k=1024 | 11096 |
+| DiT gate_up | m=8192 n=5614 k=1024 | 11393 |
+| DiT down_proj | m=1024 n=5614 k=4096 | 12472 |
+| vocos pwconv1 | m=4096 n=2548 k=1024 | 10867 |
+| vocos pwconv2 | m=1024 n=2548 k=4096 | 9526 |
+
+**10.4–12.5 TFLOPS，两个网络一样。** 所以 vocoder 并不是「matmul 特别差」。
+
+**torch 侧（`torch.profiler`，32 步 DiT + 1 次 vocoder，共 29.08 s）**
+
+| 内核 | ms | 占比 | 调用 |
+|---|---|---|---|
+| cuDNN SoftMaxForward | 6995.6 | **24.1%** | 1408 |
+| cutlass gemm 64×64 tn（attention QK^T）| 4248.4 | 14.6% | 1408 |
+| elementwise（LN/GELU/残差）| 3264.5 | 11.2% | 4259 |
+| float16_copy（autocast 转换）| 3031.8 | **10.4%** | 7240 |
+| turing_fp16 gemm 256×128（FFN 线性层）| 2855.1 | 9.8% | 5632 |
+| cutlass gemm 64×64 nn（attention PV）| 2508.9 | 8.6% | 1408 |
+| BUnaryFunctor（sin/cos 等）| 2025.5 | 7.0% | 1412 |
+| turing gemm 128×128 | 1602.6 | 5.5% | 4224 |
+
+拆开算：
+
+- **torch 的 matmul 其实很快**：FFN 线性层 132.6 TFLOP / 4.74 s ≈ **28 TFLOPS**；
+  attention 的两个 gemm 181.8 TFLOP / 6.76 s ≈ **27 TFLOPS**。**是 ggml 的 2.4 倍**
+  （cuBLAS tiling 好得多，这在 2070 上是事实）。
+- **但 torch 把 56% 的时间花在了非 matmul 上**：独立的 softmax kernel 7.0 s + 逐元素
+  6.2 s + autocast 的 fp16 拷贝 3.0 s。
+- 那个 softmax 是 **没有融合的**：1408 次调用（32 步 × 22 层 × 2），每次都要读写完整的
+  `[2, 16, 5614, 5614]` fp16 注意力矩阵 ≈ 2.0 GB → 5 ms/次 ≈ 400 GB/s，纯带宽打满。
+  也就是说 torch 走的是「物化 T×T 再 softmax」，不是 flash attention。
+
+而 ggml 用 `ggml_flash_attn_ext`：QK^T + softmax + PV 融在一个 kernel 里，T×T 矩阵
+从不落地。
+
+**所以完整解释是：**
+
+| | ggml | torch | 谁赢 |
+|---|---|---|---|
+| DiT matmul 效率 | 11.4 TFLOPS | ~28 TFLOPS | torch（2.4×）|
+| DiT 非 matmul 开销 | ~26%（fused FA，无 autocast）| **56%**（未融合 softmax + autocast 拷贝 + 逐元素）| **ggml** |
+| **DiT 净结果** | **7.4 s** | **30.0 s** | **ggml 4.05×** |
+| vocoder（无 attention、单次前向）| 10.4 TFLOPS | cuDNN conv 更快 | **torch 3.2×** |
+
+**DiT 我们赢在结构**（融合 CFG + flash attention + 整图提交，削掉了 torch 那 56%），
+**vocoder 输在纯算力**（torch 没有可以被削掉的结构浪费，于是它 2.4 倍的 kernel 优势
+直接体现出来）。
+
+推论：想缩小 vocoder 差距，唯一路径是提高 ggml 的 matmul 效率本身（10.4 → cuBLAS 的
+~28），而这件事上游也没做（见下一节实测）。不是调图能解决的。
+
 ### 上游版本能不能救？（结论：不能，但这一节的测量方法本身值得记）
 
 我们 pin 在 `30bf8685`（v0.19.0），上游 master 已领先 **1301 个 commit**。为了判断
