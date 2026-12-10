@@ -4,7 +4,11 @@
 // v. 2.0. If a copy of the MPL was not distributed with this file, You can
 // obtain one at https://mozilla.org/MPL/2.0/.
 // SoulX-Singer SVS runtime -- model loader for the SVSW container.
+#include <cstdint>
+#include <memory>
+#include <utility>
 #include "model.h"
+#include "port.h"
 
 #include "gguf.h"
 
@@ -43,9 +47,9 @@ std::shared_ptr<Model> load_model_svsw(const std::string & path, ggml_backend_t 
     FILE * f = std::fopen(path.c_str(), "rb");
     if (!f) throw std::runtime_error("svs: cannot open " + path);
     // 64-bit seek: the container is ~2.8 GB, which overflows MSVC's 32-bit long.
-    if (_fseeki64(f, 0, SEEK_END) != 0) { std::fclose(f); throw std::runtime_error("svs: seek failed"); }
-    const size_t size = static_cast<size_t>(_ftelli64(f));
-    if (_fseeki64(f, 0, SEEK_SET) != 0) { std::fclose(f); throw std::runtime_error("svs: seek failed"); }
+    if (fseek64(f, 0, SEEK_END) != 0) { std::fclose(f); throw std::runtime_error("svs: seek failed"); }
+    const size_t size = static_cast<size_t>(ftell64(f));
+    if (fseek64(f, 0, SEEK_SET) != 0) { std::fclose(f); throw std::runtime_error("svs: seek failed"); }
     std::printf("[svs] load_model: size=%zu bytes\n", size);
     std::fflush(stdout);
 
@@ -335,7 +339,7 @@ std::shared_ptr<Model> load_model_gguf(const std::string & path, ggml_backend_t 
     std::vector<uint8_t> tmp;
     for (int64_t i = 0; i < nt; ++i) {
         const size_t idx = static_cast<size_t>(i);
-        if (_fseeki64(f, static_cast<int64_t>(data_base + offs[idx]), SEEK_SET) != 0) {
+        if (fseek64(f, static_cast<int64_t>(data_base + offs[idx]), SEEK_SET) != 0) {
             std::fclose(f);
             throw std::runtime_error("svs: seek failed for " + names[idx]);
         }

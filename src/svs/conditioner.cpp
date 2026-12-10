@@ -9,6 +9,9 @@
 // across the diffusion steps. It is computed ONCE per request and its result
 // is fed to the DiT as a persistent tensor. Nothing here may be placed inside
 // the per-step DiT graph.
+#include <cstdint>
+#include <string>
+#include <vector>
 #include "conditioning.h"
 
 #include "dwconv.h"

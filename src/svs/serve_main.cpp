@@ -9,6 +9,7 @@
 // Thin wrapper: the model is opened once through the C ABI and every request goes
 // through svs_synthesize. Nothing about synthesis lives here, so the HTTP layer could
 // be pointed at any implementation of the same ABI.
+#include <utility>
 #include "json.h"
 #include "svs_capi.h"
 

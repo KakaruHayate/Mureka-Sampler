@@ -10,6 +10,13 @@ project(svs CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# Every static library here also has to be linkable into the shared C ABI library. On
+# ELF that requires -fPIC: without it the link fails with "relocation R_X86_64_TPOFF32
+# ... local-exec is incompatible with -shared" (pocketfft's thread_local thread count
+# is the first thing to trip it). It is a no-op on Windows and the GPU dominates
+# runtime, so it is set globally rather than per target.
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
 set(GGML_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml" CACHE PATH "ggml source tree")
 
 if(NOT EXISTS "${GGML_DIR}/CMakeLists.txt")

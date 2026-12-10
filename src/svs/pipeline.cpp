@@ -3,7 +3,13 @@
 // This Source Code Form is subject to the terms of the Mozilla Public License,
 // v. 2.0. If a copy of the MPL was not distributed with this file, You can
 // obtain one at https://mozilla.org/MPL/2.0/.
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
 #include "pipeline.h"
+
+#include "port.h"
 
 #include "dit.h"
 #include "ggml-backend.h"
@@ -42,13 +48,7 @@ std::vector<float> make_noise(uint64_t seed, size_t n) {
 Pipeline::Pipeline(const std::string & model_path, const std::string & phoneset_path,
                    const std::string & backend_name, bool disable_coopmat2)
     : backend_name_(backend_name), model_path_(model_path), phoneset_path_(phoneset_path) {
-    if (disable_coopmat2) {
-#if defined(_WIN32)
-        _putenv_s("GGML_VK_DISABLE_COOPMAT2", "1");
-#else
-        setenv("GGML_VK_DISABLE_COOPMAT2", "1", 1);
-#endif
-    }
+    if (disable_coopmat2) set_env("GGML_VK_DISABLE_COOPMAT2", "1");
     const auto t0 = std::chrono::steady_clock::now();
     backend_ = ggml_backend_init_by_name(backend_name.c_str(), nullptr);
     if (!backend_) {

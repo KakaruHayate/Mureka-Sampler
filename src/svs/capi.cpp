@@ -7,6 +7,9 @@
 // C ABI surface (include/svs_capi.h) over the resident Pipeline. Keep every rule in
 // docs/API.md intact here: JSON in / JSON out, no exception escapes, strings owned by
 // the library until svs_free_string, and request paths confined to the configured root.
+#include <cstdint>
+#include <stdexcept>
+#include <utility>
 #include "svs_capi.h"
 
 #include "json.h"

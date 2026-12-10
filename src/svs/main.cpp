@@ -8,9 +8,13 @@
 //   svs_cli --model svs-f32.bin --phoneset phone_set.json \
 //           --prompt-meta ref.json --target-meta tgt.json --prompt-wav ref24k.wav \
 //           --backend vulkan --out out.wav [--stage mel|preflow|denoise|full] [--ref-dir dir]
+#include <cstdint>
+#include <cstdlib>
+#include <stdexcept>
 #include "conditioning.h"
 #include "dit.h"
 #include "model.h"
+#include "port.h"
 #include "vocos.h"
 
 #include "ggml-backend.h"
@@ -234,7 +238,7 @@ int main(int argc, char ** argv) {
         // hatch that disables coopmat2 entirely (slow but maximally
         // conservative). ggml reads it at backend init.
         if (has_flag(argc, argv, "--no-coopmat2")) {
-            _putenv_s("GGML_VK_DISABLE_COOPMAT2", "1");
+            svs::set_env("GGML_VK_DISABLE_COOPMAT2", "1");
             std::printf("[svs] coopmat2 disabled entirely (slow fallback)\n");
         }
 
