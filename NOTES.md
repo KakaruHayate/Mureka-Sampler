@@ -965,6 +965,103 @@ gsv.cpp 有一个「邪修」（`gsv_dit.cpp:1447`）：前 N 次迭代**完全�
 
 ---
 
+## 推理服务化：C ABI + HTTP 接口契约
+
+`dev` 分支的定位是 **Mureka-Sampler 的一个推理服务实现**，未来可能有定位相同的另一个框架
+顶替它。所以接口契约的设计目标不是「描述我们怎么实现」，而是**任何实现都必须满足的最小
+外部行为**。契约见 `docs/API.md`。
+
+### 为什么 C ABI 只传字符串
+
+结构体布局一旦发布就不能改，否则顶替实现必须复刻内存布局。所以 ABI 只有 6 个符号，全部
+接收/返回 UTF-8 JSON：
+
+```c
+uint32_t svs_abi_version(void);
+char *   svs_manifest(void);
+void *   svs_open(const char * config_json, char ** err);
+void     svs_close(void * handle);
+char *   svs_synthesize(void * handle, const char * request_json);
+void     svs_free_string(char * s);
+```
+
+参数增长（新的采样选项、新的输出）不需要升版；只有**函数集**变化才升 `SVS_ABI_VERSION`。
+调用方（Python/Node/任何语言）只需 `dlopen` + 6 个函数指针。
+
+### 契约里刻意不出现的东西
+
+没有 tensor、graph、GGUF、采样循环内部状态。请求只有「文件 + 参数」，响应只有物理量
+（帧数、采样数、毫秒）和几条不变式。特别是 `params.cache` 是**建议**：新框架可以忽略它
+（自带更优加速），调用方不得依赖命中率或耗时。
+
+写进契约的三条不变式（都是踩过坑换来的）：
+
+1. `frames.target` 必须等于官方 `DataProcessor` 在同一输入下给出的 `mel2note` 长度。
+2. `wav.samples` 必须恰好 `frames.target * 480`。
+3. `realtime_factor` = `(prompt 时长 + 输出时长) / 墙钟`。
+
+第 1、2 条**正是「两个真 bug」那两个**。把它们写进契约，等于把当时的 bug 变成永久回归项。
+
+### 确定性的准确表述（实测，别写成「可复现」就完事）
+
+默认路径走 coopmat2 tensor-core 矩阵乘，归约顺序不稳定。实测同一进程内、同一噪声、
+同一参数的两次请求：
+
+| 模式 | mel 逐位 | mel 余弦 | 波形余弦 |
+|---|---|---|---|
+| 默认 | 否 | **0.99999642** | 0.9716 |
+| `--deterministic`（= `--no-coopmat2`）| **是** | 1.000000000 | 1.000000 |
+
+跨进程更明显：4 步时默认模式两次运行 max|diff| = 2.33、波形余弦 0.9967，而
+`--no-coopmat2` 逐位相同。
+
+所以契约写的是：**`deterministic: true` + 相同噪声 + 相同参数 ⇒ 同一实现内逐位相同**；
+默认模式只保证数值等价。这条必须写清楚，否则调用方会写出靠哈希比对的错误逻辑。
+
+顺带一个判据教训：**比较模型输出要用 mel，不要用波形**。两步相同请求的 mel 余弦是
+0.99999642，波形余弦只有 0.9716 —— 波形对相位极敏感，一个千分位的谱漂移就能把波形余弦
+拉到 0.97。这和前面 DBCache 那一节是同一个坑。
+
+### 常驻收益到底在哪
+
+一次性进程每次重付约 3.3 s（backend init 1.0 s + 模型加载 2.2 s）。常驻后实测第二个请求：
+conditioning 136 → 105 ms、vocoder 263 → 256 ms（shader 按形状编译后复用）。
+
+**总耗时不能用来判断预热效果**：denoise 占绝大多数，而它受这台机器降频影响有 ±15% 抖动，
+实测第二个请求的总耗时有时反而更长（0.91×）。要看就看 conditioning / vocoder 这两项。
+
+### CI 的范围（刻意的）
+
+`.github/workflows/ci.yml` 只做三件事：
+
+1. Windows 上装 Vulkan SDK、应用 ggml 补丁、编译全部目标；
+2. 跑 `svs_selftest`（**不需要权重、不需要 GPU**）：帧数回归、JSON、wav io、C ABI 契约；
+3. 用 `ctypes` 真正 `dlopen` 一次 `svs_capi.dll`，验证 ABI 版本与 manifest；
+   外加一个 job 校验所有自研文件都带 SPDX 头、另一个 job 干跑 `patches/*.patch`
+   （防止 submodule 升级后 rope 补丁悄悄失效）。
+
+**不在 CI 跑推理**：模型 1.4 GB 不在仓库里，runner 也没有 GPU，任何合成测试都是空转。
+合成对拍继续留在本地流程（见下）。
+
+`svs_selftest` 里最关键的一条是帧数回归：
+
+```c
+// 十个 0.1 s 的音符：朴素累加 0.9999999999999999 -> 49 帧；补偿求和 1.0 -> 50 帧。
+check(s.frames == 49, "build_score follows plain summation (49), not compensation (50)");
+```
+
+退化到补偿求和会当场失败，而不是像当时那样安静地发版。
+
+### 操作教训：提交作者身份
+
+给 `main` 打许可提交时用了 `-c user.name=Kakaru -c user.email=kakaru@users.noreply.github.com`，
+结果 GitHub 上显示成一个没有关联账号的「kakaru」。本仓库的正确身份是 git config 里的
+`KakaruHayate <kakaru.hk@hotmail.com>`（dev 上所有提交都是它）。已用
+`commit --amend --reset-author` 修正并强制推送。**以后不要覆盖 user.name/user.email**，
+直接用仓库配置。
+
+---
+
 ## 两个真 bug（iSTFT 裁剪 + 帧数），以及它们为什么一直没被发现
 
 ### bug 1：iSTFT 用了 `center=True`，参考是 `padding="same"`

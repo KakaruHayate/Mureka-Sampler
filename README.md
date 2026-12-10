@@ -97,21 +97,37 @@ cmake -S . -B build/svs -G Ninja -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build build/svs --config Release -j 8
 ```
 
+产物：
+
+| 目标 | 说明 |
+|---|---|
+| `svs_cli` | 一次性命令行（对拍与批处理） |
+| `svs_capi` | 稳定 C ABI 动态库，JSON 进 / JSON 出，见 [docs/API.md](docs/API.md) |
+| `svs_serve` | 常驻 HTTP/JSON 推理服务 |
+| `svs_selftest` | 契约自检（**不需要权重、不需要 GPU**，CI 跑这个） |
+
+`svs_cli`、`svs_capi`、`svs_serve` 共享同一个静态库 `svs_core`，所以三条路径的数值行为
+一致。
+
 ## 权重
 
-`models/*.bin` 不在仓库内。从 SoulX-Singer 官方 checkpoint 导出（推荐 F16）：
+模型不在仓库内（`models/` 已 gitignore）。从 SoulX-Singer 官方 checkpoint 导出为 **GGUF**
+（通用格式，F16）：
 
 ```powershell
 python tools/export_svs.py `
   --checkpoint <path-to>/model.pt `
-  --out models/svs-f16.bin --dtype f16
+  --out models/svs-f16.gguf --dtype f16
 ```
+
+`mel.mel_basis` 会被强制保留成 F32（`HOST_F32` 白名单）：它是 mel 前端的常量矩阵，
+降到 F16 会让 mel 误差从 1.3e-4 涨到 1.6e-4。其余权重全部 F16。
 
 ## 用法
 
 ```powershell
 build/svs/svs_cli.exe `
-  --model models/svs-f16.bin `
+  --model models/svs-f16.gguf `
   --phoneset <dir>/phone_set.json `
   --prompt-meta <dir>/prompt_meta.json --target-meta <dir>/target_meta.json `
   --prompt-wav <dir>/prompt_24k.wav `
@@ -134,6 +150,7 @@ DBCache 默认关闭：
 --no-f16-attn            attention 的 k/v 用 F32（默认用 F16，约慢 2.5×）
 --fused-attn             融合 2T 序列的 flash attention（A/B 对照，慢 25%）
 --no-coopmat2            全局关闭 coopmat2（逐位可复现，2.4–3.0× 慢）
+--skip-steps N           跳过前 N 次模型调用（gsv.cpp 的邪修；实测有害，见 NOTES）
 ```
 
 `--cache-max-accum` 和 `--cache-downsample 1` 是**稳定性要求**，不只是调优：
@@ -141,6 +158,58 @@ DBCache 默认关闭：
 cached/full 决策，同一配置可能给出 cosine 0.999 或 0.605。默认值经扫描选定
 （32 步：59.4% 命中，mel cosine 0.99942 vs 无缓存）；[NOTES.md](NOTES.md) 的
 `## DBCache 参数扫描` 一节有完整的前沿表。
+
+## 推理服务（常驻）
+
+一次性进程每次要重付约 3.3 s（backend init 1.0 s + 模型加载 2.2 s）。常驻服务只付一次：
+
+```powershell
+build/svs/svs_serve.exe `
+  --model models/svs-f16.gguf `
+  --phoneset <dir>/phone_set.json `
+  --root . --port 7701
+```
+
+```powershell
+curl http://127.0.0.1:7701/v1/health
+curl -X POST http://127.0.0.1:7701/v1/synthesize -H "Content-Type: application/json" -d '{
+  "api": "svs/v1",
+  "prompt": {"audio": "prompt_24k.wav", "meta": "prompt_meta.json"},
+  "target": {"meta": "target_meta.json"},
+  "params": {"steps": 32, "cfg": 3.0, "cache": true},
+  "output": {"wav": "out.wav"}
+}'
+```
+
+**完整契约见 [docs/API.md](docs/API.md)** —— 那份文档是外部唯一需要依赖的东西，
+因为 `dev` 分支只是 Mureka-Sampler 的一个推理服务实现，未来可能被定位相同的另一个框架
+顶替。契约刻意不含任何实现概念（没有 tensor、graph、GGUF），只描述文件 + 参数 + 响应不变式。
+
+要点：
+
+- `--root` 是**路径沙箱**：请求里的路径必须落在其内，否则 `403 path_denied`。默认只绑
+  回环地址，因为请求携带文件路径。
+- 合成是**串行**的（单 GPU 上下文），HTTP 层一次处理一个连接。
+- **逐位可复现只在 `--deterministic` 下成立**（等价于 `--no-coopmat2`）。默认路径走
+  tensor-core 矩阵乘，归约顺序会漂移：实测同一噪声两次请求 mel 余弦 0.99999642 但
+  **不是逐位相同**，波形余弦 0.9716。`--deterministic` 下两次请求逐位相同。
+- 常驻的实际收益是模型加载与首次形状编译：实测第二个请求的 conditioning 从 136 ms 降到
+  105 ms、vocoder 从 263 ms 降到 256 ms。总耗时仍由 denoise 主导，受这台机器降频影响
+  抖动较大，所以不要拿总耗时判断预热效果。
+
+C ABI 只有 6 个符号，全部传 UTF-8 JSON 字符串（`include/svs_capi.h`）：
+
+```c
+uint32_t svs_abi_version(void);
+char *   svs_manifest(void);
+void *   svs_open(const char * config_json, char ** err);
+void     svs_close(void * handle);
+char *   svs_synthesize(void * handle, const char * request_json);
+void     svs_free_string(char * s);
+```
+
+结构体布局永远不进 ABI，所以参数增长不需要升版；只有**函数集**变化才会升 `SVS_ABI_VERSION`。
+顶替实现只要导出这 6 个符号并满足 [docs/API.md](docs/API.md) 第 8 节的检查清单。
 
 ## 参考实现与对拍
 
