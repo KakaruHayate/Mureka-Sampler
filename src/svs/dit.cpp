@@ -792,6 +792,16 @@ std::vector<float> Dit::sample(const std::vector<float> & noise, DitStats * stat
 
     for (int64_t step = 0; step < s.opt.steps; ++step) {
         const float t = (static_cast<float>(step) + 0.5f) * h;
+
+        // gsv.cpp's skip-first-step trick: advance the time grid, but do not evaluate
+        // the model and do not move xt. The next evaluated step must be a full one, so
+        // the cache state is reset here.
+        if (step < s.opt.skip_steps) {
+            want_cached = false;
+            if (stats) ++stats->skipped_steps;
+            continue;
+        }
+
         const auto feats = timestep_features(t, kHidden);
 
         const int64_t next = step + 1;

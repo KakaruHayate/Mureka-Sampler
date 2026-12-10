@@ -273,6 +273,7 @@ int main(int argc, char ** argv) {
         // ---- denoise ----
         svs::DitOptions opt;
         opt.steps = steps;
+        opt.skip_steps = std::stoll(arg(argc, argv, "--skip-steps", "0"));
         opt.guidance = cfg;
 
         // DBCache FnB0 + TaylorSeer(order 1). Disabled unless --cache is given.

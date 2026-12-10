@@ -23,6 +23,11 @@ struct DitOptions {
     bool    cache = false;
     int64_t fn_blocks = 2;
     int64_t warmup_steps = 4;
+    // Skip the first N sampler iterations entirely (gsv.cpp's skip-first-step trick):
+    // no model evaluation and no xt update, while the time grid keeps advancing, so
+    // sampling starts at t = N*h from the same noise. Saves N steps of compute and
+    // avoids the least reliable early velocity estimates.
+    int64_t skip_steps = 0;
     // Relative L1 velocity change below which the Mn block is skipped.
     // Swept 2026-12 on the 32-step config (see NOTES): the hit rate is capped by
     // max_continuous_cached, not by this threshold -- 0.30 and 0.60 give the same
@@ -84,7 +89,7 @@ struct DitOptions {
 };
 
 struct DitStats {
-    int64_t full_steps = 0, cached_steps = 0, uncond_reused = 0;
+    int64_t full_steps = 0, cached_steps = 0, uncond_reused = 0, skipped_steps = 0;
     std::vector<float> diff_cond, diff_uncond;   // per-step relative L1
 };
 
