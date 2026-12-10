@@ -28,7 +28,7 @@
 **优化（已完成 / 已否决）**
 
 - 参考 gsv.cpp 的优化 · FLASH_ATTN 用 F16 的 k/v（最大单项收益）
-- 融合序列 2T → T+L · `RMS_NORM_MUL` 融合（找到根因但拿不下）
+- 融合序列 2T → T+L · `RMS_NORM_MUL` 融合（根因是图拓扑邻接，已拿下）
 - iSTFT 搬到 GPU · FFN 与 elementwise · mel 提取改用 pocketfft
 - ggml 补丁：rope kernel 的 workgroup 占用率 · 两条新线索的探索结果 · 图优化缺口
 - 试过：gsv.cpp 的「跳过第一步」（结论：这里没用）
@@ -625,7 +625,7 @@ gsv.cpp 的 ur=2 更优说明它的 neg 更平滑（模型/cfg 不同）。
 
 | 我们图里的模式 | 补丁想替换成 | ggml-vulkan 现状 |
 |---|---|---|
-| `adaptive_rms` = `rms_norm → mul`（45 次/步）| `ggml_layernorm_affine` | **已融合为 `RMS_NORM_MUL`**（`ggml-vulkan.cpp:17129`）|
+| `adaptive_rms` = `rms_norm → mul`（45 次/步）| `ggml_layernorm_affine` | 后端**有** `RMS_NORM_MUL` 管线（`ggml-vulkan.cpp`），但当时从未触发；把 scale 改成图叶子后已融合，见「`RMS_NORM_MUL` 融合：已拿下」|
 | `add(bias) → silu`（mel_mlp 等）| `ggml_add_act` | elementwise 链已由后端融合 |
 
 证据（perf log，单步）：
@@ -1561,9 +1561,10 @@ matmul 数量已是最少（qkv、gate_up 各自合并）。
   「一行」、y 表示 pair 索引；`n_dims=64` 只有 32 个 pair → 256 线程里 224 个空转，
   且每个 workgroup 只搬 256 B。改这个要 fork 上游 shader。已用 inplace 把写回压在
   刚读过的 cache line 上（省了 15%）。
-- **MUL 2.0%**：`adaptive_rms` 的 `rms_norm * scale`，`RMS_NORM_MUL` 融合被
-  `ggml_can_fuse_subgraph` 的 view_src 规则拒绝（scale 是每步图内张量的切片），
-  改成独立张量也不触发。
+- **MUL 2.0% → 已解决**：`adaptive_rms` 的 `rms_norm * scale` 现在由 `RMS_NORM_MUL`
+  融合一次算完（单次 0.335 → 0.133 ms）。真正的原因是 scale 的 view 子树把
+  RMS_NORM 和 MUL 在拓扑序上隔开；把 scale 变成图输入叶子后邻接成立。端到端 -1.92%，
+  数值逐位不变。
 - **ADD 1.8%**：`MUL_MAT_ADD` 融合只支持 mat-vec（`ggml_nrows(mul) != 1` 直接返回
   false），我们是 batched matmul。
 - **CPY 1.2%**：F16 k/v 的 cast 是必须的，而且它换来 240 ms（30 倍回报）。
@@ -1645,25 +1646,69 @@ lane 1（uncond）原本带一个 P 长的零前缀，**唯一用途是被 mask 
 token」写的，改完融合长度后 `h_rm_comb`/`rm_pred_buf` 越界断言。两处都要跟着
 span 一起改成 `T+L`。
 
-## `RMS_NORM_MUL` 融合：找到根因，但仍拿不下
+## `RMS_NORM_MUL` 融合：已拿下（根因是图的拓扑邻接，不是 view_src）
 
-`ggml_can_fuse_subgraph` 末尾有一条容易忽略的规则：
+**结论先说**：AdaRMSNorm 的 `rms_norm(x) * scale` 现在由 ggml 的 `RMS_NORM_MUL`
+管线一次算完，单次 0.335 ms → 0.133 ms（**2.5×**），端到端 denoise **-1.9%**，
+数值逐位不变。**没有改 ggml**。
+
+### 之前为什么判断"拿不到"
+
+早先的排查找到两条线索：`ggml_can_fuse_subgraph` 里有限制（view 链只能指向常量张量），
+以及即使换成 `ggml_cont(view)` 也依然不触发。当时的结论是"除非让 scale 变成模型常量，
+否则拿不到"——**这个结论是错的**。
+
+### 真正的根因：节点不邻接
+
+`ggml_can_fuse_ext` 要求融合的节点在 `cgraph->nodes` 里**连续**：
 
 ```c
-// external view sources are allowed only for weight tensors, which are constant
-struct ggml_tensor * view_src = node->view_src;
-while (view_src) {
-    if (ggml_node_list_find_tensor(...) == -1 && !ggml_is_constant(view_src)) return false;
-    view_src = view_src->view_src;
+if (i > 0) {
+    struct ggml_tensor * prev = cgraph->nodes[node_idxs[i - 1]];
+    if (node->src[0] != prev && node->src[1] != prev) return false;
 }
 ```
 
-我们的 scale 是 `ggml_view_2d(bank, ...)`（`bank` 是每步由图内 GEMM 算出的节点），
-view 链指向非恒定张量 → 拒。改成 `ggml_cont(view)`（`view_src == NULL`）后**依然
-不触发**，说明还有别的未公开条件。已回退成无拷贝的 view 写法（省 45 次 4 KB 拷贝）。
+而 scale 是每层从 modulation bank 上切出来的 `view`（再 `reshape_1d`、有时还有 `add`）。
+图的拓扑序来自后序 DFS：求 `mul(n, scale)` 时先走 `n` 的子树、再走 `scale` 的子树、
+最后发 `mul`——所以 **scale 的子树必被排在 RMS_NORM 与 MUL 之间**，邻接永远不成立。
+用 `SVS_DUMP_GRAPH=1` 一查就清楚：
 
-结论：这条约 9.6 ms/步的收益在不改后端的前提下拿不到，除非让 scale 变成真正的
-模型常量（那要么改算法，要么接受每步 1024×4096 的逐元素缩放，都不划算）。
+```
+RMS_NORM 之后紧跟的节点：RESHAPE/VIEW（45 次），MUL（0 次）
+```
+
+`ggml_cont` 之所以没用，正是因为它仍然是一个**节点**，照样插在中间。
+
+### 解法：把 scale 变成图的叶子
+
+scale 只依赖 timestep，所以可以每步单独算出来写进 io tensor。做法是一个**小图**
+（`build_modulation`）每步算 `te → bank → head scale`，然后 45 个 `ggml_cpy` 直接
+写进 45 个叶子（全在 GPU 上，无回读、无 host 上传）。denoise 图里 `mul` 的两个操作数
+就变成「RMS_NORM 节点」和「叶子」，邻接成立，融合触发。
+
+perf logger 的确认：
+
+```
+RMS_NORM_MUL RMS_NORM(1024,5415,1,1): 45 x 133 us     ← 45 = 44 层 + head
+```
+
+### 两个走错的方向（记下来免得重走）
+
+1. **把 bank 的 GEMM 按 step 批量化**（n = steps）：`MUL_MAT_VEC` 路径被打到
+   **14.6 s 一次**。bank 是 {1024 → 45056} 的投影，n 天生极小，必须保持 n=1。
+2. **用 `GGML_VK_DISABLE_FUSION=1` 当 A/B 对照**：它同时关掉了**改动前就已经存在**的
+   融合（`MUL_MAT+ADD` 等），于是新旧的"差分"被放大成 10.8% —— 那是"所有融合的总收益"，
+   不是本改动的收益。正确的对照是**新旧二进制交错运行**，得到 1.92%。
+
+### 量测方式（值得照抄）
+
+- 同二进制 `DISABLE_FUSION` A/B：能看到 `RMS_NORM`/`MUL` 两类 dispatch 消失
+  （45+45 → 0+0），但**不能**用来量化收益。
+- 新旧二进制交错（old, new, new, old，取 min）：32 步 + cache，
+  **7843 ms → 7692 ms（-1.92%）**。顺序交错是为了抵消这台机器的单调降频。
+- 数值中性：`--no-coopmat2`（逐位可复现模式）下新旧二进制 mel **逐位相同**
+  （`max|diff| = 0`）。默认模式跨进程本来就不逐位一致，不能用作比较。
 
 ## iSTFT 搬到 GPU（用现有算子，不 fork ggml）
 
@@ -2022,10 +2067,13 @@ vocos pwconv2 的 `split_k=3`，快 12%，即 0.2 ms/次 × 30 块 ≈ 6 ms/次 
 | ADD | 14.1 | ~270 GB/s |
 | RMS_NORM | 6.1 | ~157 GB/s |
 
-GLU 已经接近带宽上限，没有可挤的。其余三个合计 29.5 ms/步（6.5%），把它们融成一个
-kernel 能省掉中间态的写+读，理论上约 **2–3%**。但 **v0.19.0 没有 `ADD_RMS_NORM` 这类
-融合算子**（`ggml.h` 里只有独立的 `RMS_NORM`/`RMS_NORM_BACK`），实现它等于给 ggml 加算子
-+ 写 Vulkan shader —— 属于上一节被排除的 shader 工作，且收益 2–3%。
+GLU 已经接近带宽上限，没有可挤的。其余三个合计 29.5 ms/步（6.5%）。
+
+**这一项后来做成了**，但不是靠加算子：v0.19.0 虽然没有 `ADD_RMS_NORM`，却有
+`RMS_NORM_MUL` 的融合管线，只是我们的图永远触发不了它（scale 的 view 子树把
+RMS_NORM 和 MUL 隔开了）。把 scale 改成图输入叶子后融合生效，单次 0.335 → 0.133 ms，
+端到端 **-1.92%**，数值逐位不变。细节见「`RMS_NORM_MUL` 融合：已拿下」一节。
+残余的 `ADD`（残差，3.0%）没有可融合的搭档，仍在带宽上限附近。
 
 ### 结论
 

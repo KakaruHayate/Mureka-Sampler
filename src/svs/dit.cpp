@@ -55,18 +55,18 @@ std::vector<float> timestep_features(float t, int width) {
     return out;
 }
 
-// AdaRMSNorm: rms_norm(x) * scale, where `scale` is a precomputed {1024, 1}
-// slice of the modulation bank. Splitting the projection out lets all 44
-// scale vectors come from a single GEMM per step (see build_modulation_bank).
+// AdaRMSNorm: rms_norm(x) * scale, where `scale` is a {1024} vector coming from the
+// modulation bank. Splitting the projection out lets all 44 scale vectors come from a
+// single GEMM per step (see build_modulation).
+//
+// `scale` must be a graph LEAF for ggml-vulkan to fuse RMS_NORM+MUL into one kernel; see
+// the comment on the `scale` member. With a scale computed inside the graph the MUL is
+// never adjacent to the norm, the fusion silently declines, and the scale costs a
+// separate full-size pass (~0.2 ms x 45 per step).
 ggml_tensor * adaptive_rms(ggml_context * ctx, ggml_tensor * x, ggml_tensor * scale) {
     ggml_tensor * n = ggml_rms_norm(ctx, x, kNormEps);
-    // ggml_mul already broadcasts a {kHidden, 1} operand (it asserts
-    // ggml_can_repeat(b, a)), so the ggml_repeat that used to sit here was pure
-    // overhead: it MATERIALISED a {kHidden, 2T} copy of a 1024-vector on every
-    // layer (REPEAT measured 11 ms per full step) and, worse, broke the
-    // RMS_NORM + MUL fusion in the Vulkan backend, which only matches when the
-    // two ops are adjacent. Dropping it fuses the scale into the rms_norm
-    // kernel and removes the repeat entirely.
+    // ggml_mul broadcasts the {kHidden} operand, so no ggml_repeat is needed: the repeat
+    // that used to sit here materialised a {kHidden, n} copy on every layer (11 ms/step).
     return ggml_mul(ctx, n, scale);
 }
 
@@ -294,6 +294,25 @@ struct Dit::Impl {
     // Anchors live on the HOST: they only change on full steps, and keeping
     // them host-side avoids every ggml_cpy between graphs (a cpy result is a
     // VIEW of its destination, which made cross-graph hand-off unreliable).
+    // ---- AdaRMSNorm scales, precomputed per step and fed as graph LEAVES ----
+    // ggml-vulkan can fuse RMS_NORM+MUL into a single kernel, but only when the MUL is
+    // the node immediately after RMS_NORM and its scale operand is already available.
+    // A scale built inside the graph (view + reshape + add of the modulation bank) is
+    // always emitted between the two, so the fusion never fired -- measured 0 of 45
+    // RMS_NORM nodes had a MUL successor, and the scale remained a separate full-size
+    // MUL pass (~5 ms/step). As io tensors the scale has no producing node, the fusion
+    // triggers, and the values are identical.
+    std::vector<ggml_tensor *> scale;   // 2*kLayers scales + the head norm scale
+    // Small persistent graph that computes this step's te/bank and copies the 44 bank
+    // slices plus the head scale into the leaves above. It has to be a separate
+    // submission because the leaves must be fully written before the denoise graph runs.
+    ggml_context * ctx_mod = nullptr;
+    ggml_gallocr_t alloc_mod = nullptr;
+    ggml_cgraph * graph_mod = nullptr;
+    ggml_tensor * mod_t = nullptr;      // {kHidden} timestep features input
+    void build_modulation();
+    void update_scales(int64_t step);
+
     ggml_tensor * rm_pred_buf = nullptr;  // {1024, 2T} TaylorSeer residual, uploaded on a hit
     std::vector<float> h_rm, h_rm_prev, h_rm_delta;   // fused {kHidden, 2T} TaylorSeer state
     std::vector<float> h_rm_comb;         // {1024*2T} lane-stacked residual for a hit
@@ -311,6 +330,8 @@ struct Dit::Impl {
     }
     ~Impl() {
         free_graphs();
+        if (alloc_mod) { ggml_gallocr_free(alloc_mod); alloc_mod = nullptr; }
+        if (ctx_mod) { ggml_free(ctx_mod); ctx_mod = nullptr; }
         if (buf_io) ggml_backend_buffer_free(buf_io);
         if (ctx_io) ggml_free(ctx_io);
     }
@@ -326,8 +347,15 @@ struct Dit::Impl {
 
     void free_all() {
         free_graphs();
+        // The modulation graph hands its results to leaves that live in buf_io, so it
+        // must go before the io buffer and context.
+        if (alloc_mod) { ggml_gallocr_free(alloc_mod); alloc_mod = nullptr; }
+        if (ctx_mod) { ggml_free(ctx_mod); ctx_mod = nullptr; }
+        graph_mod = nullptr;
+        mod_t = nullptr;
         if (buf_io) { ggml_backend_buffer_free(buf_io); buf_io = nullptr; }
         if (ctx_io) { ggml_free(ctx_io); ctx_io = nullptr; }
+        scale.clear();
     }
 
     void compute_cond_proj(const std::vector<float> & cond);
@@ -413,6 +441,68 @@ void Dit::Impl::reset_cache() {
     continuous = 0;
 }
 
+// Build the small per-step graph that fills the AdaRMSNorm scale leaves.
+//
+// The scale tensors must be *leaves* of the denoise graph so that ggml-vulkan's
+// RMS_NORM+MUL fusion can fire (see the note in build_graph). That means something else
+// has to produce them, and doing it in a separate tiny submission keeps the projection
+// at n=1 -- batching the bank GEMM over steps takes the MUL_MAT_VEC path and measured
+// 14.6 s for a single call.
+void Dit::Impl::build_modulation() {
+    const int64_t blocks = 2 * kLayers;
+
+    ggml_init_params ip{};
+    ip.mem_size   = 128ull << 20;
+    ip.mem_buffer = nullptr;
+    ip.no_alloc   = true;
+    ctx_mod = ggml_init(ip);
+    if (!ctx_mod) throw std::runtime_error("svs: modulation ggml_init failed");
+
+    ggml_context * c = ctx_mod;
+    mod_t = ggml_new_tensor_2d(c, GGML_TYPE_F32, kHidden, 1);
+    ggml_set_input(mod_t);
+
+    ggml_tensor * te = ggml_mul_mat(c, model.w.get("dit.diff_step_mlp.0.weight"), mod_t);
+    te = ggml_add(c, te, model.w.get("dit.diff_step_mlp.0.bias"));
+    te = ggml_silu(c, te);
+    te = ggml_mul_mat(c, model.w.get("dit.diff_step_mlp.2.weight"), te);
+    te = ggml_add(c, te, model.w.get("dit.diff_step_mlp.2.bias"));          // {1024, 1}
+
+    // ---- modulation bank: ONE GEMM for all 44 AdaRMSNorm scales ----
+    ggml_tensor * bank = ggml_mul_mat(c, model.mod_bank_w, te);             // {44*1024, 1}
+    bank = ggml_add(c, bank, ggml_reshape_2d(c, model.mod_bank_b, blocks * kHidden, 1));
+    bank = ggml_reshape_2d(c, bank, kHidden, blocks);                       // {1024, 44}
+
+    ggml_tensor * head = ggml_mul_mat(c, model.w.get("dit.norm.to_weight.weight"), te);
+    head = ggml_add(c, head,
+                    ggml_reshape_2d(c, model.w.get("dit.norm.to_weight.bias"), kHidden, 1));
+
+    graph_mod = ggml_new_graph(c);
+    // Copy straight into the leaves: no readback and no host upload of the scales.
+    for (int64_t b = 0; b < blocks; ++b) {
+        ggml_tensor * v = ggml_view_2d(c, bank, kHidden, 1, bank->nb[1], b * bank->nb[1]);
+        ggml_build_forward_expand(graph_mod, ggml_cpy(c, v, scale[static_cast<size_t>(b)]));
+    }
+    ggml_build_forward_expand(
+        graph_mod,
+        ggml_cpy(c, ggml_reshape_2d(c, head, kHidden, 1), scale[static_cast<size_t>(blocks)]));
+
+    alloc_mod = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+    if (!alloc_mod || !ggml_gallocr_alloc_graph(alloc_mod, graph_mod)) {
+        throw std::runtime_error("svs: modulation alloc");
+    }
+}
+
+void Dit::Impl::update_scales(int64_t step) {
+    const int64_t steps = opt.steps > 0 ? opt.steps : 1;
+    const int64_t j = (step >= 0 && step < steps) ? step : 0;
+    const float tval = (static_cast<float>(j) + 0.5f) / static_cast<float>(steps);
+    const auto feats = timestep_features(tval, kHidden);
+    ggml_backend_tensor_set(mod_t, feats.data(), 0, feats.size() * sizeof(float));
+    if (ggml_backend_graph_compute(backend, graph_mod) != GGML_STATUS_SUCCESS)
+        throw std::runtime_error("svs: modulation compute failed");
+}
+
 GraphHandles Dit::Impl::build_graph(GraphMode mode, int64_t fn_blocks) {
     GraphHandles g;
 
@@ -482,32 +572,16 @@ GraphHandles Dit::Impl::build_graph(GraphMode mode, int64_t fn_blocks) {
         ggml_set_output(g.dbg_x); ggml_set_output(g.dbg_c); ggml_set_output(g.dbg_embed);
     }
 
-    // timestep embedding (depends on t, recomputed every step)
-    ggml_tensor * dt = ggml_reshape_2d(ctx, tt, kHidden, 1);
-    ggml_tensor * te = ggml_mul_mat(ctx, model.w.get("dit.diff_step_mlp.0.weight"), dt);
-    te = ggml_add(ctx, te, model.w.get("dit.diff_step_mlp.0.bias"));
-    te = ggml_silu(ctx, te);
-    te = ggml_mul_mat(ctx, model.w.get("dit.diff_step_mlp.2.weight"), te);
-    te = ggml_add(ctx, te, model.w.get("dit.diff_step_mlp.2.bias"));          // {1024, 1}
-
-    // ---- modulation bank: ONE GEMM for all 44 AdaRMSNorm scales ----
-    ggml_tensor * bank = ggml_mul_mat(ctx, model.mod_bank_w, te);             // {44*1024, 1}
-    bank = ggml_add(ctx, bank, ggml_reshape_2d(ctx, model.mod_bank_b, 2 * kLayers * kHidden, 1));
-    bank = ggml_reshape_2d(ctx, bank, kHidden, 2 * kLayers);                  // {1024, 44}
-
-    const auto scale_at = [&](int64_t block) {
-        ggml_tensor * v = ggml_view_2d(ctx, bank, kHidden, 1, bank->nb[1], block * bank->nb[1]);
-        // 1-D {kHidden}, matching the shape llama.cpp uses for its RMSNorm
-        // weight. The Vulkan RMS_NORM+MUL fusion only accepts the adjacency and
-        // shapes of that pattern, and with a {kHidden, 1} operand it silently
-        // declined, leaving the scale as a separate MUL kernel (9.6 ms/step).
-        // A plain view: nb[1] == kHidden*4 and ne[1] == 1, so it is already
-        // contiguous and copying it would be pure overhead (45 per step).
-        // (Tried ggml_cont here too, to satisfy ggml_can_fuse_subgraph's view_src
-        // rule, but RMS_NORM+MUL still declines -- the check has further
-        // conditions we could not satisfy with a per-step computed scale.)
-        return ggml_reshape_1d(ctx, v, kHidden);                              // {1024}
-    };
+    // AdaRMSNorm scales are precomputed per step and arrive as io tensors.
+    //
+    // They MUST be leaves: ggml-vulkan's RMS_NORM+MUL fusion requires the MUL to be the
+    // node immediately after RMS_NORM, and a scale computed inside this graph (a view,
+    // reshape and add of the modulation bank) is always topologically emitted between
+    // the two. Measured before this change: 0 of 45 RMS_NORM nodes had a MUL successor,
+    // so the fusion never fired and the scale stayed a separate 22 MB MUL pass. With a
+    // leaf operand the adjacency holds and the fusion triggers (verified: MUL disappears
+    // from the per-step profile and RMS_NORM_MUL takes its place).
+    const auto scale_at = [&](int64_t block) { return scale[block]; };
 
     // Only the cached graph stops early; Full and Pos both run every layer.
     const int64_t end_layer = (mode == GraphMode::Cached) ? fn_blocks : kLayers;
@@ -531,9 +605,7 @@ GraphHandles Dit::Impl::build_graph(GraphMode mode, int64_t fn_blocks) {
         // Replace the skipped Mn block with its TaylorSeer prediction.
         h = ggml_add(ctx, h, rm_pred_buf);
     }
-    ggml_tensor * fscale = ggml_mul_mat(ctx, model.w.get("dit.norm.to_weight.weight"), te);
-    fscale = ggml_add(ctx, fscale, ggml_reshape_2d(ctx, model.w.get("dit.norm.to_weight.bias"), kHidden, 1));
-    ggml_tensor * o = adaptive_rms(ctx, h, ggml_reshape_1d(ctx, fscale, kHidden));
+    ggml_tensor * o = adaptive_rms(ctx, h, scale_at(2 * kLayers));
     o = ggml_mul_mat(ctx, model.w.get("dit.mel_out_mlp.0.weight"), o);
     o = ggml_add(ctx, o, model.w.get("dit.mel_out_mlp.0.bias"));
     o = ggml_silu(ctx, o);
@@ -638,6 +710,10 @@ void Dit::prepare(const std::vector<float> & cond, int64_t prompt_frames, int64_
         // DBCache device buffer. Allocated unconditionally so the io buffer
         // layout is identical in cache and non-cache runs.
         s.rm_pred_buf = ggml_new_tensor_2d(s.ctx_io, GGML_TYPE_F32, kHidden, NF);
+        // AdaRMSNorm scales as io tensors; see the member comment for why they must be
+        // leaves rather than graph outputs.
+        s.scale.assign(static_cast<size_t>(2 * kLayers + 1), nullptr);
+        for (auto & st : s.scale) st = ggml_new_tensor_1d(s.ctx_io, GGML_TYPE_F32, kHidden);
         s.buf_io = ggml_backend_alloc_ctx_tensors(s.ctx_io, s.backend);
         if (!s.buf_io) throw std::runtime_error("svs: dit io alloc failed");
 
@@ -674,6 +750,7 @@ void Dit::prepare(const std::vector<float> & cond, int64_t prompt_frames, int64_
     s.ref_mel_host = ref_mel;
     s.compute_cond_proj(cond);
     s.compute_uncond_vec();
+    s.build_modulation();
     s.reset_cache();
 
     if (shape_changed) {
@@ -750,7 +827,6 @@ std::vector<float> Dit::velocity(const std::vector<float> & latent, float t, int
     std::vector<float> xin;
     s.fill_xin(latent, xin);
     ggml_backend_tensor_set(s.g_full.xin, xin.data(), 0, xin.size() * sizeof(float));
-    ggml_backend_tensor_set(s.g_full.t, feats.data(), 0, feats.size() * sizeof(float));
     if (ggml_backend_graph_compute(s.backend, s.g_full.graph) != GGML_STATUS_SUCCESS)
         throw std::runtime_error("svs: dit velocity failed");
 
@@ -828,6 +904,9 @@ std::vector<float> Dit::sample(const std::vector<float> & noise, DitStats * stat
         }
 
         const auto feats = timestep_features(t, kHidden);
+        // Fills the AdaRMSNorm scale leaves for this step; shared by every graph
+        // variant below. Has to run before the denoise graph is submitted.
+        s.update_scales(step);
 
         const int64_t next = step + 1;
         const bool allow = want_cached && s.anchor_valid && next != last && s.g_cached.graph &&
@@ -852,7 +931,6 @@ std::vector<float> Dit::sample(const std::vector<float> & noise, DitStats * stat
             // ---- positive-only step: lane 0 through all layers, neg reused ----
             s.fill_xin(xt, xin);
             ggml_backend_tensor_set(s.g_pos.xin, xin.data(), 0, static_cast<size_t>(T) * kMelDim * sizeof(float));
-            ggml_backend_tensor_set(s.g_pos.t, feats.data(), 0, feats.size() * sizeof(float));
             if (ggml_backend_graph_compute(s.backend, s.g_pos.graph) != GGML_STATUS_SUCCESS)
                 throw std::runtime_error("svs: dit pos step failed");
             ggml_backend_tensor_get(s.g_pos.pred, pred.data(), 0, lane * sizeof(float));
@@ -863,8 +941,7 @@ std::vector<float> Dit::sample(const std::vector<float> & noise, DitStats * stat
                 std::vector<float> full(lane * 2);
                 s.fill_xin(xt, xin);
             ggml_backend_tensor_set(s.g_full.xin, xin.data(), 0, xin.size() * sizeof(float));
-                ggml_backend_tensor_set(s.g_full.t, feats.data(), 0, feats.size() * sizeof(float));
-                if (ggml_backend_graph_compute(s.backend, s.g_full.graph) == GGML_STATUS_SUCCESS)
+                    if (ggml_backend_graph_compute(s.backend, s.g_full.graph) == GGML_STATUS_SUCCESS)
                     ggml_backend_tensor_get(s.g_full.pred, full.data(), 0, full.size() * sizeof(float));
 
                 const size_t nprobe = static_cast<size_t>(T) * kHidden;
@@ -916,7 +993,6 @@ std::vector<float> Dit::sample(const std::vector<float> & noise, DitStats * stat
             ggml_backend_tensor_set(s.rm_pred_buf, s.h_rm_comb.data(), 0, span * sizeof(float));
             s.fill_xin(xt, xin);
             ggml_backend_tensor_set(s.g_cached.xin, xin.data(), 0, xin.size() * sizeof(float));
-            ggml_backend_tensor_set(s.g_cached.t, feats.data(), 0, feats.size() * sizeof(float));
             auto t_c = clk();
             if (ggml_backend_graph_compute(s.backend, s.g_cached.graph) != GGML_STATUS_SUCCESS)
                 throw std::runtime_error("svs: dit cached step failed");
@@ -932,7 +1008,6 @@ std::vector<float> Dit::sample(const std::vector<float> & noise, DitStats * stat
             auto t_a = clk();
             s.fill_xin(xt, xin);
             ggml_backend_tensor_set(s.g_full.xin, xin.data(), 0, xin.size() * sizeof(float));
-            ggml_backend_tensor_set(s.g_full.t, feats.data(), 0, feats.size() * sizeof(float));
             auto t_b = clk();
             if (ggml_backend_graph_compute(s.backend, s.g_full.graph) != GGML_STATUS_SUCCESS)
                 throw std::runtime_error("svs: dit full step failed");
