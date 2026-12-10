@@ -1,0 +1,45 @@
+Subject: [PATCH] vulkan: add matmul tile / split_k probe overrides
+
+Debug knobs used to measure whether the matmul pipeline heuristic picks
+the best variant for a given shape. Behaviour is unchanged when unset.
+
+  GGML_VK_FORCE_MATMUL_SIZE=l|m|s   force the tile-size class
+  GGML_VK_FORCE_SPLIT_K=<n>         force the k-split factor
+
+diff --git a/src/ggml-vulkan/ggml-vulkan.cpp b/src/ggml-vulkan/ggml-vulkan.cpp
+--- a/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -8690,6 +8690,14 @@
+         return 1;
+     }
+ 
++    // Mureka-Sampler probe: force split_k. See GGML_VK_FORCE_MATMUL_SIZE above.
++    {
++        static const char * force_split_k = getenv("GGML_VK_FORCE_SPLIT_K");
++        if (force_split_k != nullptr) {
++            return (uint32_t) atoi(force_split_k);
++        }
++    }
++
+     uint32_t split_k = 1;
+     if (ctx->device->shader_core_count != 0 && m >= pipeline->wg_denoms[0] && n >= pipeline->wg_denoms[1]) {
+         // If k is 'large' and the SMs will fill less than halfway, use split_k.
+@@ -8734,6 +8742,18 @@
+     const bool mm_l = is_q8_1 ? ctx->device->mul_mat_l_int[src0_type] : ctx->device->mul_mat_l[src0_type];
+     const bool mm_m = is_q8_1 ? ctx->device->mul_mat_m_int[src0_type] : ctx->device->mul_mat_m[src0_type];
+     const bool mm_s = is_q8_1 ? ctx->device->mul_mat_s_int[src0_type] : ctx->device->mul_mat_s[src0_type];
++
++    // Mureka-Sampler probe: force the tile-size class. Used to measure whether the
++    // heuristic below picks the best variant for a given shape; unset = no change.
++    {
++        static const char * force_size = getenv("GGML_VK_FORCE_MATMUL_SIZE");
++        if (force_size != nullptr && !is_q8_1) {
++            const char want = force_size[0];
++            if (want == 'l' && mm_l) { return aligned ? mmp->a_l : mmp->l; }
++            if (want == 'm' && mm_m) { return aligned ? mmp->a_m : mmp->m; }
++            if (want == 's' && mm_s) { return aligned ? mmp->a_s : mmp->s; }
++        }
++    }
+ 
+     if (ctx->device->coopmat2) {
+         const uint32_t shader_core_count = ctx->device->shader_core_count;

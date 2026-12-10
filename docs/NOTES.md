@@ -1965,35 +1965,93 @@ Turing FP16-in/FP32-accumulate 峰值约 **29.9 TFLOPS**（RTX 2070），cuBLAS 
 - **非 matmul 共约 14%**，且都是带宽受限（GLU 实测约 177 GB/s，而 2070 峰值 ~448 GB/s）。
   融合/向量化最多拿走其中一半，即 **4–7%**。
 
-### 排序后的选项
+### 实测一：只调 matmul 选择启发式 → 没有空间
 
-| 优先 | 项 | 预期收益 | 代价/风险 |
-|---|---|---|---|
-| 1 | ggml Vulkan matmul 的 tiling/shader 调优（Turing 非 coopmat 路径）| denoise **1.5–1.9×** | 要动 `third_party/ggml` 的 `mul_mm.comp` 与 `ggml_vk_guess_matmul_pipeline`，成为**上游贡献**而非本项目改动 |
-| 2 | 融合非 matmul（GLU/RMS_NORM/残差/ROPE 进 matmul epilogue 或打包成宽 kernel）| 4–7% | ggml 没有通用 epilogue 融合，需自己加算子或 fork |
-| 3 | 消掉 CPY/CONCAT（2.2%）| ~2% | 要重做 lane 布局，牵动 CFG 融合与 DBCache 图变体 |
-| 4 | vocoder（295 ms）| 占带 cache 请求的 **3.7%** | **低价值**，除非 vocoder 变成瓶颈 |
+给 ggml 加了两个探针开关（`patches/0002-matmul-tile-probe.patch`，不设环境变量时行为不变）：
+`GGML_VK_FORCE_MATMUL_SIZE=l|m|s` 和 `GGML_VK_FORCE_SPLIT_K=n`。用它把我们的真实 shape 扫了一遍
+（`bench/mm_sweep.py`，交错多轮取最小值）：
+
+tile 档位（相对 `auto`）：
+
+| shape | auto | `l` | `m` | `s` |
+|---|---|---|---|---|
+| DiT down_proj k=4096 m=1024 n=5415 | 3.3 ms | 3.3 +0% | 4.4 −25% | 5.1 −35% |
+| DiT gate_up k=1024 m=8192 n=5415 | 6.7 | 6.7 +0% | 8.9 −25% | 9.9 −32% |
+| DiT o_proj k=1024 m=1024 n=5415 | 1.0 | 1.0 +0% | 1.2 −17% | 1.4 −29% |
+| DiT qkv k=1024 m=3072 n=5415 | 2.6 | 2.6 +4% | 3.3 −18% | 3.9 −31% |
+| vocos pwconv1 k=1024 m=4096 n=2547 | 1.7 | 1.7 −6% | 2.1 −24% | 2.4 −33% |
+
+`auto` 与 `l` **完全一致** —— 启发式本来就选到了最大档。`m`/`s` 全线更慢。
+
+`split_k` 也试了：`auto` 已等于 1；强制 2/3 在几乎所有 shape 上慢 4–28%（唯一例外是
+vocos pwconv2 的 `split_k=3`，快 12%，即 0.2 ms/次 × 30 块 ≈ 6 ms/次 vocoder 调用，
+占带 cache 请求 0.07%，不值得为它加形状特判）。
+
+端到端复核：强制 `s` 档 8 步 denoise **4646 ms** vs `auto` **3382 ms**（慢 37%），
+与微基准一致，也证明探针确实是活的。
+
+**结论：选择层面已经最优。那 55% 的差距全在 shader 内层（tiling 本体），属上游工作量。**
+
+### 实测二：CPY/CONCAT（10.5 ms/步）不是浪费
+
+用图转储（`SVS_DUMP_GRAPH=1`）把它们逐节点归因：
+
+- **CPY 44 个/步 = 2/层**，是 `cast(k→F16)` 和 `cast(v→F16)`，不是 rope scatter。
+  关掉 F16 attention 对照：
+
+  | | CPY | FLASH_ATTN_EXT | denoise（8 步）|
+  |---|---|---|---|
+  | 默认（F16 k/v）| **5.3 ms/步** | **58.6 ms/步** | 3639 ms |
+  | `--no-f16-attn` | 0.1 ms/步 | 317.5 ms/步 | 5534 ms |
+
+  即：花 5.2 ms 的 cast，省下 259 ms 的 attention —— **50 倍划算**。不是可优化项。
+- **CONCAT 23 个/步 = 1/层**，是 `ggml_concat(o0, o1)` 把两条 CFG lane 的 attention 输出
+  拼回 `{1024, T+L}`。拆掉它就得让整个 FFN 也按 lane 分成两次 matmul，代价是每层权重
+  多读一遍（约 +32 MB/层 ≈ +0.7 GB/步）再加一倍 kernel 启动，与省下的 0.5 GB 拷贝基本抵消。
+  而 lane 拆分本身就是之前"融合 2T → T+L"那一轮的收益来源，不能倒回去。
+
+### 实测三：融合逐元素算子（29.5 ms/步）需要新算子，且收益比预期小
+
+每层结构是 `2 × (RMS_NORM + MUL + ADD)`，正是 `45 / 45 / 46` 个 `[1024,5415]` 算子。
+先看它们是否真的慢：
+
+| 算子 | ms/步 | 有效带宽 |
+|---|---|---|
+| GLU（swiglu）| 16.4 | **354 GB/s**（读 177 MB + 写 88 MB）｜峰值约 448 |
+| MUL | 9.3 | ~284 GB/s |
+| ADD | 14.1 | ~270 GB/s |
+| RMS_NORM | 6.1 | ~157 GB/s |
+
+GLU 已经接近带宽上限，没有可挤的。其余三个合计 29.5 ms/步（6.5%），把它们融成一个
+kernel 能省掉中间态的写+读，理论上约 **2–3%**。但 **v0.19.0 没有 `ADD_RMS_NORM` 这类
+融合算子**（`ggml.h` 里只有独立的 `RMS_NORM`/`RMS_NORM_BACK`），实现它等于给 ggml 加算子
++ 写 Vulkan shader —— 属于上一节被排除的 shader 工作，且收益 2–3%。
 
 ### 结论
 
-`M3 = Vulkan kernel 级优化` 这个名字有误导性：**约 80% 的可得收益在 ggml 上游的
-matmul shader，而不是本项目自己的 kernel**。本项目范围内能确定拿下的只有 3（~2%）和
-1 的一部分（如果只调 shader 选择启发式而不改 shader 本体）。
+三项都在实测后被否掉，理由是可验证的：选择已最优（一）、剩余项要么 50 倍划算要么结构性（二）、
+融合需新算子且只有 2–3%（三）。**M3 剩下的实质收益只在 matmul shader 的 tiling 本体**，
+那是上游贡献量级的工作，本项目不该做。
 
-对照一下性价比：DBCache 用调参拿到 **2.1×**，而 matmul 要从 45% 打到 90% 才能拿到 2.1×
-——前者已经做完，后者是上游工作量级。
+对照性价比：DBCache 用调参拿到 **2.1×**（已完成），而 matmul 要从 45% 打到 90% 才同样 2.1×。
 
-另外，启动开销（backend init 1.0 s + 模型加载 2.2 s）不属于 M3，但对一次性进程来说
-比任何 kernel 优化都显著；常驻服务已经各付一次。
+启动开销（backend init 1.0 s + 加载 2.2 s）不属于 M3，但对一次性进程比任何 kernel 优化都
+显著；常驻服务已经各付一次。
 
-复现：
+### 复现工具
 
 ```powershell
+# 每步算子分布（必须跑够步数：单步时 GPU 在低时钟，同一算子会高 7–8 倍）
 $env:GGML_VK_PERF_LOGGER='1'
-build/svs/svs_cli.exe --model models/svs-f16.gguf --phoneset <dir>/phone_set.json `
-  --prompt-meta <dir>/prompt_meta.json --target-meta <dir>/target_meta.json `
-  --prompt-wav <dir>/prompt_24k.wav --backend Vulkan0 --stage full --steps 8 --cfg 3 --out out.wav
+build/svs/svs_cli.exe --model models/svs-f16.gguf ... --stage full --steps 8 --cfg 3 --out out.wav
 python tools/prof_by_op.py build/prof8.log --steps 8
+
+# matmul 档位 / split_k 扫描（探针补丁提供环境变量）
+python bench/mm_sweep.py --reps 20 --rounds 2
+
+# 图节点归因（找 CPY/CONCAT/ADD 的来源）
+$env:SVS_DUMP_GRAPH='1'
+build/svs/svs_cli.exe ... --stage velocity
 ```
 
 ---

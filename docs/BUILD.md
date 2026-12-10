@@ -98,13 +98,17 @@ python tools/apply_ggml_patches.py           # 应用
 python tools/apply_ggml_patches.py --check   # 只看状态
 ```
 
-目前只有一个，纯性能修复：
+目前有两个：
 
 | 补丁 | 改动 | 收益 |
 |---|---|---|
 | `0001-rope-workgroup-occupancy.patch` | Vulkan rope shader workgroup `(1,256)` → `(32,8)`，x/y 角色互换 | rope 605 → 128 µs/次（4.7×），约 21 ms/步 |
+| `0002-matmul-tile-probe.patch` | 给 matmul 选择加上 `GGML_VK_FORCE_MATMUL_SIZE=l\|m\|s` 与 `GGML_VK_FORCE_SPLIT_K=n` 两个环境变量 | 无（**不设环境变量时行为完全不变**）。用于验证选择启发式是否最优，`bench/mm_sweep.py` 依赖它 |
 
-**没打补丁也能构建**（CMake 在 configure 阶段给 WARNING）。CI 会断言补丁确实落地，
+补丁按文件名顺序**依次**应用，后面的补丁是相对前面的结果写的。所以不要单独
+`git apply --check` 某一个补丁，用脚本（它会处理顺序与幂等）。
+
+**没打补丁也能构建**（CMake 在 configure 阶段给 WARNING）。CI 会断言两者都落地，
 所以 submodule 升级导致补丁失效会立刻失败，而不是安静变慢。
 
 ## 验证

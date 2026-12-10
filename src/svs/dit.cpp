@@ -575,6 +575,22 @@ GraphHandles Dit::Impl::build_graph(GraphMode mode, int64_t fn_blocks) {
         ggml_build_forward_expand(g.graph, g.dbg_embed);
         ggml_build_forward_expand(g.graph, g.dbg_l0);
     }
+    if (std::getenv("SVS_DUMP_GRAPH")) {
+        // Debug aid: list every node so unexpected layout ops (CPY/CONT/CONCAT) can be
+        // traced back to the call site that created them.
+        std::fprintf(stderr, "[svs] graph nodes: %d\n", ggml_graph_n_nodes(g.graph));
+        for (int i = 0; i < ggml_graph_n_nodes(g.graph); ++i) {
+            const ggml_tensor * t = ggml_graph_node(g.graph, i);
+            std::fprintf(stderr, "[g] %-16s %-14s <- %-14s %-16s [%lld,%lld]",
+                         ggml_op_name(t->op), t->name,
+                         t->src[0] ? ggml_op_name(t->src[0]->op) : "-",
+                         t->src[0] ? t->src[0]->name : "-",
+                         (long long) t->ne[0], (long long) t->ne[1]);
+            if (t->src[1])
+                std::fprintf(stderr, " %-14s %-16s", ggml_op_name(t->src[1]->op), t->src[1]->name);
+            std::fprintf(stderr, "\n");
+        }
+    }
     g.alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
     if (!g.alloc || !ggml_gallocr_alloc_graph(g.alloc, g.graph))
         throw std::runtime_error("svs: dit graph alloc failed");
