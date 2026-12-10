@@ -755,6 +755,43 @@ for k in 0..K-1:
 （之前 0.99992430，max_abs 0.192 → 0.107）、等长 velocity
 `0.99999827 / 0.99999863`。
 
+### 上游版本能不能救？（结论：不能，但这一节的测量方法本身值得记）
+
+我们 pin 在 `30bf8685`（v0.19.0），上游 master 已领先 **1301 个 commit**。为了判断
+「升级能不能拿到 matmul 性能」，写了 `bench/mm_bench`：一个独立 micro-benchmark，
+可以分别链接任意 ggml 树，跑我们真实的 shape（`A {k,m} F16 × B {k,n} F32`）。
+
+**第一轮结果（顺序：pinned → upstream）看起来 upstream 全面领先 8–15%。**
+把顺序反过来、并且加大到 40 次重复之后，差异全部消失：
+
+| shape | 上游 master | pinned |
+|---|---|---|
+| vocos pwconv1 k=1024 m=4096 n=2548 | 10867 | 10920 |
+| vocos pwconv2 k=4096 m=1024 n=2548 | 9526 | 9723 |
+| DiT down_proj k=1024 m=4096 n=2869 | 10537 | 10672 |
+| DiT o_proj k=1024 m=1024 n=5417 | 8530 | 9636 |
+| DiT gate_up k=1024 m=8192 n=5417 | 11734 | 11894 |
+| square k=4096 m=4096 n=4096 | 14697 | 13291 |
+
+（GFLOPS）**结论：升级 1301 个 commit 换不到 matmul 性能。** 不值得为此重打 rope
+补丁、处理 API 变动。
+
+这也顺带修正了本文档里另一处判断：之前从 perf logger 读到 vocos 的 pwconv 只有
+**7.3 TFLOPS**，于是以为「图太大拖累了 matmul」。隔离测下来同一份 ggml 在同样
+shape 上是 **10.4 TFLOPS**——和 app 内一致。7.3 是 **logger 自身的开销**（每次提交
+插 timestamp query + 同步），说明 GGML_VK_PERF_LOGGER 的数字只能做**同条件下**的相对
+比较，不能当绝对值用。
+
+**天花板**：ggml 在 2070 上做 F16 matmul 就是 10–14 TFLOPS，cuBLAS 约 20 TFLOPS
+（按 torch 87 ms 完成同样 1.28 TFLOP 推算）。这是 ggml-vulkan 在 Turing 上的 tiling
+特性，上游没有解决。
+
+**测量方法上的教训**（这台机器尤其明显）：先跑完 A 再跑 B 必然让 B 占便宜，
+因为 GPU 时钟/功耗状态是渐进的。所有 A/B 必须**交替**，或者至少反过来再测一遍。
+本次和之前 DBCache 稳定性那次都是同一个坑。
+
+
+
 ### 关于 ConvTranspose1d（gsv.cpp 的 hifigan）
 
 查过 gsv.cpp 的 HiFiGAN：它用 **subpixel 卷积**（`gsv_vocoder_ggml.cpp:70-89`）实现
