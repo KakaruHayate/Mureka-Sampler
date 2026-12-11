@@ -83,7 +83,7 @@ curl http://127.0.0.1:7701/v1/health
 | **M2** | 精度：F16 权重（GGUF，发布格式）| 完成 |
 | **M3** | Vulkan kernel 级优化 | 未开始 |
 | — | 推理服务化：C ABI + HTTP + 常驻 | 完成 |
-| **P2** | 采样器：UTAU/OpenUtau 接入设计 + 参考音频策略 | 调研/原型完成（[phase2/DESIGN.md](docs/phase2/DESIGN.md)）|
+| **P2** | 采样器：接入设计 + 参考音频（V6 定稿）+ P0 协议原型 | 调研/设计完成；P0 外部 resampler 原型通过 52 项协议自检（[phase2/p0-protocol.md](docs/phase2/p0-protocol.md)）|
 
 与 Python 参考实现的逐阶段对拍（当前值）：`reference_mel 1.00000000`、
 `conditioning 0.99999957`、denoise mel 0.99999（32 步）。

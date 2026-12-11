@@ -14,6 +14,7 @@
 | [phase2/research-landscape.md](phase2/research-landscape.md) | 关心后端替换/prompt 工程的人 | mureka-synth 公开信息、SoulX 论文、prompt 工程最佳实践 |
 | [phase2/voicebank-inventory.md](phase2/voicebank-inventory.md) | 处理音源的人 | 中文 CVVC 音源清单、oto 取段公式、SoulX 音素映射、音源许可 |
 | [phase2/svs-meta-format.md](phase2/svs-meta-format.md) | 生成 meta 的人 | SoulX metadata 语义、mel2note 规则、note_type、坑清单 |
+| [phase2/p0-protocol.md](phase2/p0-protocol.md) | 要跑/改采样器的人 | **P0 外部 resampler/wavtool 原型**：协议解析、temp.bat 乐句识别、V6 prompt→target→切片、缓存、OpenUtau 部署与限制 |
 | [../THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) | 法务/合规 | vendored 组件的许可 |
 
 ## 建议阅读顺序

@@ -19,6 +19,7 @@
 > - [`voicebank-inventory.md`](voicebank-inventory.md)：中文 CVVC 音源清单 / oto 语义 / 音素映射
 > - [`EXPERIMENTS.md`](EXPERIMENTS.md)：参考音频策略实验与听感包
 > - [`svs-meta-format.md`](svs-meta-format.md)：SoulX metadata 语义（score→meta 转换器）
+> - [`p0-protocol.md`](p0-protocol.md)：**P0 实现说明**（外部 resampler/wavtool 原型、协议、缓存、部署、限制）
 
 ---
 
@@ -705,7 +706,7 @@ MFCC 均值/方差余弦（越大越像）。
 
 | 阶段 | 内容 | 验收 |
 |---|---|---|
-| **P0（1–2 天）** | 冒烟：resampler/wavtool 双角色 exe + 服务拉起 + 单音素调 `svs_serve` | OpenUtau 里能听到 SVS 声音 |
+| **P0（1–2 天）** | 冒烟：resampler/wavtool 双角色 + `temp.bat` 乐句识别 + 整句一次合成 + 切片 + 缓存 | **完成（Python 原型 + C launcher，52 项协议自检通过；见 [p0-protocol.md](p0-protocol.md)）** |
 | **P1（3–5 天，主路径）** | `temp.bat` 乐句识别 + 累积/切片 + 规则版 prompt（U1/U2）+ 缓存 + 44.1k；多目录音源打包 | 单乐句连续播放；改音符只重渲相关窗口；能导出整曲 wav |
 | **P2（3–5 天）** | pitchbend→F0 精确映射、VC/VV 标注、分块与接缝、deterministic、OOV/声调策略 | 编辑-播放循环无卡顿；与官方 meta 对拍 |
 | **P3（可选）** | 会话式 prepare/render、低步数预渲染、多语言、上游 PR 评估 | — |
@@ -722,6 +723,7 @@ MFCC 均值/方差余弦（越大越像）。
 | 工具 | `tools/build_cvvc_prompt.py`（**主路径**：CVVC 规则版 prompt + audit 溯源 + BS.1770 整体响度归一）、`tools/loudness.py` + `tools/normalize_loudness.py`（响度测量/限制/成片归一）、`tools/build_worldline_prompt.py` + `tools/worldline.py`（**WL**：worldline 粗渲染、与 target 等长的参考）、`tools/build_prompt.py`（旧版/实验：单韵母/音节库/前缀粗渲染/`--used-samples`）、`tools/score_to_meta.py` + `tools/test_score_to_meta.py`（score→meta）、`tools/vb_inventory.py`（音源清单） |
 | 听感包 | `out/phase2/listen/`（18 段，16-bit 归一化；**不进 git**）|
 | 对比 demo 页 | `out/phase2/demo/index.html`（仿 mureka-synth demo：参考音频 + prompt 溯源 + MIDI 钢琴卷帘/F0 + 结果对比；**不进 git**）|
+| P0 原型 | `tools/mureka_sampler.py`、`tools/utau_protocol_sim.py`、`tools/launcher/`、[`docs/phase2/p0-protocol.md`](p0-protocol.md) |
 | 复现脚本 | `_research/phase2-exp/`（实验、评测、确定性检查、demo 生成；不进 git） |
 
 ---
