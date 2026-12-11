@@ -8,8 +8,8 @@
 > 面向读者的最短路径：
 >
 > ```powershell
-> C:\Python314\python.exe tools\score_to_meta.py --dump-example > score.json
-> C:\Python314\python.exe tools\score_to_meta.py --score score.json --out target_meta.json
+> python tools\score_to_meta.py --dump-example > score.json
+> python tools\score_to_meta.py --score score.json --out target_meta.json
 > ```
 >
 > 拿 `build\ref\prompt_*` 当 prompt，把 `target_meta.json` 交给 `svs_cli`/`svs_serve` 即可。
@@ -391,20 +391,20 @@ C++ 侧报错文本示例（可直接据此排查 meta）：
 
 ```powershell
 # 1) 看示例 score
-C:\Python314\python.exe tools\score_to_meta.py --dump-example
+python tools\score_to_meta.py --dump-example
 
 # 2) 最常用：score 模式（不写 f0，与官方 score 语义一致）
-C:\Python314\python.exe tools\score_to_meta.py `
+python tools\score_to_meta.py `
     --score score.json --out build\exp\target_meta.json `
     --phoneset build\ref\phone_set.json
 
 # 3) melody 模式：生成 50 fps f0（跟随音符音高）
-C:\Python314\python.exe tools\score_to_meta.py `
+python tools\score_to_meta.py `
     --score score.json --out build\exp\target_meta.json `
     --control melody --append-sp --tone-default 5
 
 # 4) 反向：官方 meta -> score（用于改歌词/音高、round-trip 自检）
-C:\Python314\python.exe tools\score_to_meta.py `
+python tools\score_to_meta.py `
     --reverse --meta build\ref\target_meta.json --out score.json
 
 # 5) 交给运行时
@@ -474,9 +474,9 @@ phones = sm.load_phoneset("build/ref/phone_set.json")
 ### 5.5 自测
 
 ```powershell
-C:\Python314\python.exe tools\test_score_to_meta.py -v
+python tools\test_score_to_meta.py -v
 # 若不想跑 build/venv-soulx 的官方 DataProcessor 对拍：
-$env:SVS_TEST_OFFICIAL=0; C:\Python314\python.exe tools\test_score_to_meta.py -v
+$env:SVS_TEST_OFFICIAL=0; python tools\test_score_to_meta.py -v
 ```
 
 测试内容（43 项）：
@@ -561,17 +561,17 @@ $env:SVS_TEST_OFFICIAL=0; C:\Python314\python.exe tools\test_score_to_meta.py -v
 
 ```powershell
 # 自测
-C:\Python314\python.exe tools\test_score_to_meta.py -v
+python tools\test_score_to_meta.py -v
 
 # 生成 + 看一眼帧数
-C:\Python314\python.exe tools\score_to_meta.py --score score.json --out target_meta.json
+python tools\score_to_meta.py --score score.json --out target_meta.json
 
 # melody + 尾部 0.4s 静音
-C:\Python314\python.exe tools\score_to_meta.py --score score.json --out target_meta.json `
+python tools\score_to_meta.py --score score.json --out target_meta.json `
     --control melody --append-sp
 
 # 反向检查一份官方 meta
-C:\Python314\python.exe tools\score_to_meta.py --reverse --meta build\ref\target_meta.json --out score.json
+python tools\score_to_meta.py --reverse --meta build\ref\target_meta.json --out score.json
 
 # 不占 GPU 的 C++ meta 解析 smoke test
 build\svs\svs_cli.exe --model models\svs-f16.guq.gguf `

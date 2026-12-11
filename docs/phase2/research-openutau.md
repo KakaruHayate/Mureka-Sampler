@@ -1089,7 +1089,7 @@ head/tail 建议常量：`head = 40ms`（2 帧）、`tail = 80ms`（4 帧）起�
 - `OpenUtau.Core/OpenUtau.Core.csproj:4`（net10.0）、`OpenUtau/OpenUtau.csproj:2-16`
   （net10.0-windows / R2R）
 
-### 16.2 本项目（相对 `J:\mureka-sampler`）
+### 16.2 本项目（相对仓库根目录）
 
 - `docs/API.md:95-119`（C ABI）、`:121-158`（HTTP / health / capabilities）、
   `:160-181`（config）、`:183-228`（请求字段）、`:230-264`（响应与三条不变式）、
@@ -1107,8 +1107,8 @@ head/tail 建议常量：`head = 40ms`（2 帧）、`tail = 80ms`（4 帧）起�
 
 ```powershell
 # 只读研究副本
-git clone --depth 1 https://github.com/stakira/OpenUtau.git J:\mureka-sampler\_research\OpenUtau
-cd J:\mureka-sampler\_research\OpenUtau
+git clone --depth 1 https://github.com/stakira/OpenUtau.git _research\OpenUtau
+cd _research\OpenUtau
 git rev-parse HEAD      # ca5096d060de7b9824fbe21268f3a96421c05da0
 
 # 关键结论定位（示例）

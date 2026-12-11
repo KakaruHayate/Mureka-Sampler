@@ -59,7 +59,7 @@ SRC_SR = 44100
 # the prompt audio ~20 cents sharp of its own annotation).
 DEFAULT_SUFFIXES = {"B3": 59.195, "D#4": 63.133, "G#4": 68.203}
 
-FFMPEG = os.environ.get("FFMPEG", r"C:\ffmpeg\bin\ffmpeg.exe")
+FFMPEG = os.environ.get("FFMPEG", r"ffmpeg")
 
 
 # --------------------------------------------------------------------------- #

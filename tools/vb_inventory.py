@@ -58,11 +58,11 @@ import sys
 import wave
 from collections import Counter, defaultdict
 
-DEFAULT_VB = r"J:\mureka-sampler\data\voicebanks\东方栀子_Era_CVVCHN -酡颜-"
+DEFAULT_VB = r"data\voicebanks\东方栀子_Era_CVVCHN -酡颜-"
 DEFAULT_PHONE_SET = (
-    r"J:\mureka-sampler\_research\sv-research\SoulX-Singer\soulxsinger\utils\phoneme\phone_set.json"
+    r"_research\sv-research\SoulX-Singer\soulxsinger\utils\phoneme\phone_set.json"
 )
-DEFAULT_OUTDIR = r"J:\mureka-sampler\_research\voicebank"
+DEFAULT_OUTDIR = r"_research\voicebank"
 
 # 音源自带的三个音高 bank（来自 prefix.map，见 README：B3/D#4/G#4）
 BANKS = ["B3", "D#4", "G#4"]
