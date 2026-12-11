@@ -1105,6 +1105,28 @@ check(s.frames == 49, "build_score follows plain summation (49), not compensatio
 `commit --amend --reset-author` 修正并强制推送。**以后不要覆盖 user.name/user.email**，
 直接用仓库配置。
 
+补充两条，都是后来查「Contributors 显示 2 个人」时确认的：
+
+1. **GitHub 网页编辑器用的是同一账号的 numeric-noreply 形式**
+   （`97896816+KakaruHayate@users.noreply.github.com`），带数字前缀，所以它是**已关联**的。
+   历史里因此有两个作者字符串，但它们是同一个账号（id 97896816）。
+2. 仓库加了 `.mailmap` 把两个形式归一到 `KakaruHayate <kakaru.hk@hotmail.com>`，
+   这样 `git shortlog -sne --all` 会报 **54 提交 / 1 人**（`%aN`/`%aE` 也只剩一个）。
+   那个手写的非数字 noreply 也保留了一条防御性映射——它对应的提交已被 amend 掉，
+   但这样它永远不会再作为一个独立身份出现。
+
+排查这类问题不要靠页面截图，用数据：
+
+```bash
+git log --all --format='%an <%ae>' | sort -u          # 本地真实身份
+gh api "repos/<o>/<r>/commits?sha=<branch>&per_page=100"   # 每个提交解析到哪个 login
+gh api "repos/<o>/<r>/graphs/contributors-data"            # 贡献者图背后的数据（只算默认分支）
+gh api -X GET search/commits -f q='repo:<o>/<r> author-email:<可疑邮箱>'
+```
+
+**页面的「Contributors」是缓存**：上面的接口已经只剩 1 人时，侧边栏仍可能显示 2，
+因为缓存的失效时机不受我们控制。改 `.mailmap` / 再推一次提交有助于刷新，但不保证立即生效。
+
 ---
 
 ## 两个真 bug（iSTFT 裁剪 + 帧数），以及它们为什么一直没被发现

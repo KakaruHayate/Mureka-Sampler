@@ -1,0 +1,22 @@
+# Canonical author identity for this repository.
+#
+# Every commit here is written by one person. Two author strings appear in history
+# because GitHub's web editor commits with the numeric-noreply form of the same account:
+#
+#   KakaruHayate <kakaru.hk@hotmail.com>                                   (git CLI)
+#   Kakaru <97896816+KakaruHayate@users.noreply.github.com>                (GitHub web)
+#
+# Both resolve to account KakaruHayate (id 97896816). The mapping below collapses them
+# for `git shortlog`, `git blame` and any tool that honours .mailmap, so a single
+# contributor is reported instead of two.
+#
+# The third line is defensive: an early one-off commit was made with a hand-written
+# noreply address that is not the account's (no numeric prefix), which GitHub cannot
+# link. That commit was amended and force-pushed away; the mapping stays so that the
+# author string can never surface as a separate identity again.
+#
+# Verify with:
+#   git shortlog -sne --all
+#   git log --all --format='%an <%ae>' | sort -u
+KakaruHayate <kakaru.hk@hotmail.com> Kakaru <97896816+KakaruHayate@users.noreply.github.com>
+KakaruHayate <kakaru.hk@hotmail.com> Kakaru <kakaru@users.noreply.github.com>
