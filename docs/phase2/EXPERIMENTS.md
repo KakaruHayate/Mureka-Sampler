@@ -174,7 +174,38 @@ python _research\phase2-exp\make_listen_pack.py
 
 ---
 
-## 8. 已知不足
+## 8. 端到端：音符 → score JSON → meta → 歌声
+
+验证 `tools/score_to_meta.py` 在真实管线里的闭环（这是将来 `MurekaRenderer` 内部的
+"映射"那一步；目前音符还没有 UTAU 的 PB/颤音，F0 是每音常数）：
+
+```powershell
+# 官方 meta → 可编辑的 score JSON（模拟用户在编辑器里的音符列表）
+python tools\score_to_meta.py --meta _research\sv-research\SoulX-Singer\example\audio\zh_target.json `
+  --reverse --out _research\phase2-exp\out\zh_score.json
+
+# score JSON → 官方 target meta（melody 模式，自动按音符生成 50fps f0）
+python tools\score_to_meta.py --score _research\phase2-exp\out\zh_score.json `
+  --control melody --out _research\phase2-exp\out\zh_meta_rebuilt.json
+
+# 用同一参考合成
+# （见 §5 的 synth 调用，target 换成 zh_meta_rebuilt.json，control=melody）
+```
+
+结果：
+
+| 项 | 值 |
+|---|---|
+| 音符数 / 帧数 | 20 notes → **334 帧**（原 meta 335 帧：`int(Σdur*50)` 截断丢 1 帧，工具已告警）|
+| 音高跟随（对照重建 meta 的 f0）| **96.6% 在 ±50 音分**，中位 **5.7 音分** |
+| 合成墙钟 | 1.94s（6.7s 音频）|
+
+说明这条"音符→条件→生成"的映射链是通的；剩下要补的是把 UTAU 的 pitchbend/vibrato
+折算进 F0（§5.3），以及 head/tail 与 20ms 量化的联调。
+
+---
+
+## 9. 已知不足
 
 1. **无法主观听辨**（本阶段由 agent 完成），所有"听感"结论都只是指标代理；成片已
    放入 `out/phase2/listen/`，需要人耳确认（尤其中文咬字、参考 artifact 是否被复刻）；
