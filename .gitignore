@@ -10,6 +10,12 @@ cpp_block0.bin
 # Upstream repos cloned only for research (audio.cpp, cache-dit, ...).
 /_research/
 
+# Local datasets / voicebanks (user-provided, not redistributable).
+/data/
+
+# Local generated results (phase-2 listening pack, batch outputs).
+/out/
+
 # Local runtime artifacts
 *.wav
 *.log

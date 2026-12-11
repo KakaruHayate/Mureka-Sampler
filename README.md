@@ -14,6 +14,12 @@ SVS 推理，并对外提供稳定的 C ABI 与 HTTP 接口。范围刻意收窄
 > 定位说明：接口契约（[docs/API.md](docs/API.md)）是为「未来被另一个定位相同的框架顶替」
 > 而设计的，所以它只描述外部行为，不含任何实现概念。改动契约前请先读那份文档的第 11、12 节。
 
+> **第二阶段（采样器）**：把这个推理服务做成 UTAU/OpenUtau 采样器的设计、映射、
+> 参考音频策略与实验结果见 [docs/phase2/DESIGN.md](docs/phase2/DESIGN.md)。
+> 一句话：零样本 SVS 一次生成整句，输入是「参考音频 + 音素/时长/F0(pitch 曲线)」，
+> 不是传统逐音符拉伸拼接；参考音频本身用音源采样造出来。当前后端是 SoulX-Singer
+> （即 **"Mureka"-Sampler 0.7B Preview**），终局后端是可替换的 mureka-synth。
+
 ## 快速开始
 
 ```powershell
@@ -72,6 +78,7 @@ curl http://127.0.0.1:7701/v1/health
 | **M2** | 精度：F16 权重（GGUF，发布格式）| 完成 |
 | **M3** | Vulkan kernel 级优化 | 未开始 |
 | — | 推理服务化：C ABI + HTTP + 常驻 | 完成 |
+| **P2** | 采样器：UTAU/OpenUtau 接入设计 + 参考音频策略 | 调研/原型完成（[phase2/DESIGN.md](docs/phase2/DESIGN.md)）|
 
 与 Python 参考实现的逐阶段对拍（当前值）：`reference_mel 1.00000000`、
 `conditioning 0.99999957`、denoise mel 0.99999（32 步）。
@@ -104,6 +111,7 @@ curl http://127.0.0.1:7701/v1/health
 | [docs/API.md](docs/API.md) | `svs/v1` 契约：C ABI、HTTP、JSON、可复现性、顶替检查清单 |
 | [docs/BENCHMARK.md](docs/BENCHMARK.md) | 与 PyTorch 的端到端对比、分阶段耗时、算子级归因 |
 | [docs/NOTES.md](docs/NOTES.md) | 工程日志：实现坑、图优化、验证方法、两个真 bug |
+| [docs/phase2/](docs/phase2/) | 第二阶段：采样器设计、OpenUtau 接入、参考音频实验、音源分析 |
 | [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) | 第三方组件与许可 |
 
 ## 测试
