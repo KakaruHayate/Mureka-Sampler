@@ -194,6 +194,40 @@ def vc_part(entry, cache, max_ms=280.0, thresh_db=-30.0):
     return seg[start:end].astype(np.float32).copy(), sr
 
 
+def vc_full(entry, cache):
+    """Whole VC region [offset, offset+|cutoff|]: [prev vowel][consonant].
+
+    The previous-vowel prefix is what the classic CVVC renderer overlaps with the
+    previous note, so we keep it and use it as the crossfade material at the unit
+    joint (voiced vowel into voiced vowel -- no fricative swelling into silence).
+    """
+    seg, sr, offset_ms, pre_ms = region_44k(entry, cache)
+    prefix_n = max(0, min(len(seg), int(round(pre_ms * sr / 1000.0))))
+    return seg.astype(np.float32).copy(), sr, prefix_n
+
+
+def assemble_units(units, joins, sr):
+    """Concatenate units, crossfading each joint by `joins[i]` samples.
+
+    Returns (audio, xfade_per_unit) where xfade_per_unit[i] is the overlap consumed
+    at the head of unit i (0 for the first unit), so the per-note durations can be
+    reconstructed as (len_i - xfade_i) / sr.
+    """
+    total = len(units[0]) + sum(len(u) - max(0, j) for u, j in zip(units[1:], joins))
+    out = np.zeros(max(1, total), dtype=np.float32)
+    out[:len(units[0])] = units[0]
+    off = len(units[0])
+    xf = [0]
+    for u, j in zip(units[1:], joins):
+        j = int(max(1, min(j, off // 3, len(u) // 3)))
+        ramp = np.linspace(0.0, 1.0, j, dtype=np.float32)
+        out[off - j:off] = out[off - j:off] * (1.0 - ramp) ** 0.5 + u[:j] * ramp
+        out[off:off + len(u) - j] = u[j:]
+        off += len(u) - j
+        xf.append(j)
+    return out[:off], xf
+
+
 def xfade_concat_two(a, b, xfade):
     """Equal-power crossfade of a's tail into b's head (also used for the joint)."""
     xfade = max(1, min(xfade, len(a) // 2, len(b) // 2))
@@ -295,7 +329,7 @@ def build(args):
         raise SystemExit("no notes planned")
 
     cache = {}
-    units, kept, audit = [], [], []
+    units, joins, kept, audit = [], [], [], []
     tmpdir = tempfile.mkdtemp(prefix="mureka_cvvc_")
     try:
         for it in plan:
@@ -306,10 +340,14 @@ def build(args):
             cv, sr = cv_body(cv_entry, cache, body_ms=args.cv_body_ms,
                              first=it["first"] and not args.no_first_inhale_keep)
             tile = np.zeros(0, np.float32)
+            prefix_n = 0
             if it["vc_alias"]:
                 vc_entry = get(entries, it["vc_alias"], it["suffix"])
                 if vc_entry is not None:
-                    vc, sr = vc_part(vc_entry, cache, max_ms=args.vc_max_ms)
+                    if args.vc_prefix:
+                        vc, sr, prefix_n = vc_full(vc_entry, cache)
+                    else:
+                        vc, sr = vc_part(vc_entry, cache, max_ms=args.vc_max_ms)
                     if len(vc) > 0:
                         tile = xfade_concat_two(vc, cv, int(args.xfade_ms * sr / 1000.0))
                         audit.append(dict(kind="VC", alias="%s_%s" % (it["vc_alias"], it["suffix"]),
@@ -351,6 +389,14 @@ def build(args):
                 out_pitch = float(it["pitch"])
             y = bp.pitch_shift_24k(tile, sr, semi, use_formant=True, tmpdir=tmpdir)
             units.append(y)
+            # overlap at this unit's head: use the VC previous-vowel prefix as the
+            # crossfade material (vowel->vowel), capped by --join-max-ms.
+            if prefix_n > 0 and args.vc_prefix:
+                join = min(int(round(prefix_n * SR_OUT / float(sr))),
+                           int(args.join_max_ms * SR_OUT / 1000.0))
+            else:
+                join = int(args.join_xfade_ms * SR_OUT / 1000.0)
+            joins.append(join)
             kept.append(dict(token=it["token"], pitch=out_pitch))
             audit.append(dict(kind="CV", alias="%s_%s" % (it["cv_alias"], it["suffix"]),
                               wav=os.path.relpath(os.path.join(cv_entry.set_dir, cv_entry.wav), args.bank),
@@ -363,7 +409,7 @@ def build(args):
         raise SystemExit("no units rendered")
 
     xfade = max(1, int(args.join_xfade_ms * SR_OUT / 1000.0))
-    audio, lens = bp.crossfade_concat(units, xfade)
+    audio, xf = assemble_units(units, joins[1:], SR_OUT)
     # phrase-level only: fade in the very start, fade out the very end
     fi = min(len(audio), int(5 * SR_OUT / 1000.0))
     if fi:
@@ -384,8 +430,8 @@ def build(args):
     # metadata
     n = len(units)
     durations = []
-    for i, ln in enumerate(lens):
-        durations.append((ln - xfade) / float(SR_OUT) if i < n - 1 else ln / float(SR_OUT))
+    for i, ln in enumerate(units):
+        durations.append((len(ln) - xf[i]) / float(SR_OUT))
     if tail:
         durations.append(tail / float(SR_OUT))
     toks = [k["token"] for k in kept]
@@ -457,9 +503,14 @@ def main(argv=None):
     ap.add_argument("--unit-max-ms", type=float, default=900.0)
     ap.add_argument("--xfade-ms", type=float, default=8.0,
                     help="VC -> CV joint crossfade inside one unit")
-    ap.add_argument("--join-xfade-ms", type=float, default=10.0,
-                    help="crossfade between consecutive units; keep it short, otherwise the "
-                         "fricative/aspirated onset swells in like an inhale")
+    ap.add_argument("--join-xfade-ms", type=float, default=20.0,
+                    help="crossfade at a joint when the unit has no VC prefix")
+    ap.add_argument("--join-max-ms", type=float, default=150.0,
+                    help="max joint crossfade using the VC previous-vowel prefix")
+    ap.add_argument("--vc-prefix", action="store_true", default=True,
+                    help="keep the VC previous-vowel prefix and use it as joint overlap")
+    ap.add_argument("--no-vc-prefix", dest="vc_prefix", action="store_false",
+                    help="old behaviour: cut the prefix away, short 10-20 ms joints")
     ap.add_argument("--no-first-inhale-keep", action="store_true",
                     help="(reserved) do not keep the phrase-initial consonant region")
     ap.add_argument("--omit-f0", action="store_true")
