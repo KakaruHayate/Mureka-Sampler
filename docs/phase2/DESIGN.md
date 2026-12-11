@@ -29,22 +29,25 @@
    ±50 音分内；`melody`（连续 F0 曲线，50 fps）**96.4–97.2%**。UTAU 的 pitchbend /
    vibrato / portamento 正好就是一条连续 F0 曲线 → **melody 模式才是采样器的正确输入面**。
 
-3. **参考音频是新的"音源"**。它必须由音源采样合成出来（本项目用 CVVCHN 的 CV/长音
-   采样拼接 + rubberband 变调 + 交叠），并且**音频与标注必须自洽**（音素、时长、
-   音高、F0 逐帧一致）。实验结论：**"先用传统拼接把目标谱面的前 5 秒粗渲染一遍，
-   再喂回给模型当参考"** 是质量最好的策略（51s 例曲：97.2% 帧在 ±50 音分内，
-   MFCC 与音源相似度 0.887）；单韵母 / 全音节库 / 整段目标当参考都更差或代价更高。
+3. **参考音频就是"用到的采样本身"（规则限制）**。本项目的硬约束类似 F1 的技术规则：
+   送进模型的 prompt 只能由**本乐句用到的 UTAU 采样**组成，不能掺任何外部音频。
+   这是好事——它把 prompt 的构造变成一个确定、可审计、与音源一一对应的过程，也直接
+   决定了架构：我们必须留在 UTAU 外部采样器协议里（协议每次只递给我们一个"用到的
+   采样"），而不是 fork OpenUtau 绕过它。实测规则版 prompt（40 个采样 / 27.5s，
+   三音阶原调）在 51s 例曲上做到 **97.1% 帧在 ±50 音分内、MFCC 0.906**，与上一轮
+   "目标前缀粗渲染"策略（97.2% / 0.887）持平甚至更贴音源。
 
-4. **接入点是 OpenUtau 的 `IRenderer`，不是外部 resampler**。零样本 SVS 的粒度是
-   整句，逐音符调用既丢上下文又每次重付模型加载。OpenUtau 新版的 `IRenderer.Render(RenderPhrase)`
-   恰好给的是不可变乐句快照（notes/phones/tick+ms/pitches/曲线/hash），**必须 fork**
-   （渲染器和歌手类型都不可插件化），但改动面是 4 个新文件 + 6 处小改；渲染器内部
-   走常驻 `svs_serve`（方案 B），P2 再加 `svs_capi.dll` 的 P/Invoke 低延迟后端。
+4. **不 fork，走 UTAU 外部 resampler/wavtool 协议**。零样本 SVS 的粒度是整句，但
+   协议是逐音素调用：用 melos 验证过的 **`temp.bat` 内容哈希识别乐句**，在乐句边界
+   累积该乐句所有音素调用（采样路径 + oto 参数 + 时长 + pitchbend），再对常驻
+   `svs_serve` 发**一次**整句请求，把结果切回逐音素 wav 交给 wavtool。代价是没有
+   `RenderPhrase` 现成的表达式/hash、要自己解决 44.1k 与 20ms 量化、靠 stderr 报错；
+   收益是零 fork 维护、且"只用用到的采样"由架构天然保证。
 
-5. **为了编辑一致性，采样器要"固定参考 + 确定性 + 句级缓存"**。OpenUtau 每次编辑
-   都会重渲整句；如果每次都用未固定的噪声重生成，音色会"呼吸"。默认交互模式用
-   **每歌手固定 prompt** + `deterministic` 推理 + 以 `phrase.hash` 为键的磁盘缓存；
-   "高质量导出"模式再切到"目标自渲染 prompt"。
+5. **为了编辑一致性，要 deterministic + 由采样集合决定的缓存键**。prompt 随乐句的
+   采样集合变化，所以缓存键必须含"采样集合 + 参数 + pitchbend + tempo + 模型指纹"；
+   交互模式必须开 `deterministic`，否则同一乐句两次渲染有微小差异（实测默认模式
+   两次运行的 mel 余弦 0.9993 → 音色会"呼吸"）。
 
 6. **后端可替换性已经具备**：采样器前端只依赖 `svs/v1`（JSON in/out、prompt+target
    两个 meta、control=score|melody）。将来换成未开源的 mureka-synth 时，替换的是
@@ -66,8 +69,8 @@
 | # | 事情 | 本阶段结论 |
 |---|---|---|
 | A | 前端：把 UTAU/OpenUtau 的音符、歌词、pitch 曲线映射成模型要的条件 | 采用 melody 模式 + CVVC→SoulX 音素映射；见 §5 |
-| B | 参考音频：用音源采样造出一段"这个人在唱"的参考 | 推荐"目标前 5s 的拼接粗渲染"；见 §6 |
-| C | 接入：在 OpenUtau 里以整句为单位调用后端并缓存 | fork + `IRenderer` + 常驻服务；见 §4 |
+| B | 参考音频：用音源采样造出一段"这个人在唱"的参考 | **规则版：本乐句用到的所有采样**（U1/U2）；见 §6 |
+| C | 接入：在 OpenUtau 里以整句为单位调用后端并缓存 | **不 fork**：外部 resampler/wavtool + 乐句批处理 + 常驻服务；见 §4 |
 
 ### 1.2 后端定位
 
@@ -152,46 +155,48 @@ melos:  音符采样 --拉伸/变调--> 整句 mel --声码器(1 次)--> 整句�
 
 ## 3. 架构
 
-### 3.1 分层
+### 3.1 分层（不 fork）
 
 ```
-┌───────────────────────────────────────────────────────────────┐
-│ OpenUtau (fork)                                              │
-│  UProject/UTrack/UPart ──PhraseSource──> RenderPhrase         │
-│      │  (notes/phones/tick+ms/pitches/curves/hash)            │
-│      ▼                                                        │
-│  MurekaRenderer : IRenderer          ← 新增（采样器前端）      │
-│      │  RenderPhrase → svs/v1 request                        │
-│      │  44.1k 重采样 / 20ms 量化 / 磁盘缓存 / 取消             │
-│      ▼                                                        │
-└──────┼────────────────────────────────────────────────────────┘
-       │ HTTP (127.0.0.1)  或 P/Invoke（后续）
-┌──────▼────────────────────────────────────────────────────────┐
-│ svs_serve / svs_capi（第一阶段，已冻结）                       │
-│  prompt_meta + prompt_wav  ┐                                  │
-│  target_meta               ┴─> DiT + DBCache + Vocos → 24k wav │
-└───────────────────────────────────────────────────────────────┘
-       ▲
-       │ 由采样器前端生成（每歌手一次 / 每次高质量导出一次）
-┌──────┴────────────────────────────────────────────────────────┐
-│ Prompt 管线（新增）                                           │
-│  CVVCHN 音源 + oto.ini → 取段/变调/交叠 → prompt_24k.wav      │
-│  + 同源标注 → prompt_meta.json                                │
-└───────────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────────────┐
+│ OpenUtau（原版，不改一行）                                          │
+│   UProject/UTrack/UPart ── Classic renderer ──┐                    │
+│     每个音素一次：resampler.exe / wavtool.exe   │                    │
+└────────────────────────────────────────────────┼────────────────────┘
+        │ 13 参数：采样 wav 路径 + oto(offset/preutterance/cutoff/…)   │
+        │ + 目标时长 + pitchbend 字符串 + tempo + flags                │
+┌───────▼────────────────────────────────────────────────────────────┐
+│ mureka-sampler（我们的采样器前端，单个 exe 双角色）                 │
+│  1) temp.bat 内容哈希 → 识别"这是哪一次渲染 pass / 哪个乐句"        │
+│  2) 累积本 pass 的每个音素调用（顺序/采样/时长/pitchbend）          │
+│  3) 乐句到齐 → prompt =【本乐句用到的所有采样】 + 生成 target meta   │
+│  4) POST /v1/synthesize → 24k 整句 wav                              │
+│  5) 24k→44.1k，按音素切片写 res-*.wav（wavtool 模式负责包络交叠）    │
+└───────┬────────────────────────────────────────────────────────────┘
+        │ HTTP 127.0.0.1（常驻，模型只加载一次）
+┌───────▼────────────────────────────────────────────────────────────┐
+│ svs_serve（第一阶段，已冻结）                                       │
+│   prompt_meta + prompt_wav + target_meta → DiT + Vocos → 24k wav    │
+└────────────────────────────────────────────────────────────────────┘
 ```
 
 ### 3.2 数据流（一次播放）
 
-1. OpenUtau 在编辑 300ms 后启动渲染 pass，构建 `RenderPhrase`（不可变快照）；
-2. `MurekaRenderer.Render(phrase)`：
-   - 查磁盘缓存（键含 `phrase.hash` + steps/cfg/seed + prompt 指纹）→ 命中直接返回；
-   - 把 `RenderPhrase` 映射成 `target_meta`（§4.3）：每 note 一个 tone-marked pinyin
-     token + 秒级时长 + 50fps F0；
-   - 按当前模式选 prompt：交互模式=歌手固定 prompt；高质量=用传统拼接现渲目标前 N 秒；
-   - POST `svs_serve /v1/synthesize`；
-   - 24k wav → 44.1k 重采样 → 按 `Layout.estimatedLengthMs` 裁剪/补零到 44.1k 整样本；
-   - 写缓存，返回 `RenderResult`。
-3. 引擎把结果注册为 PCM，播放/导出/波形/多轨全部复用既有逻辑（免费）。
+1. OpenUtau 编辑后启动渲染 pass，Classic renderer **逐个音素**调用外部 resampler。
+   每次调用给的是「该音素对应的采样 wav + oto 参数 + 目标时长 + pitchbend + tempo + flags」
+   ——注意：**这就是"用到的采样"，协议本身保证我们拿不到别的音频**。
+2. `mureka-sampler` 的 resampler 角色：
+   - 用 `temp.bat` 的内容哈希判断"这是哪一次渲染 pass"（hifisampler melos 验证过的方法）；
+   - 把本 pass 的调用按顺序累积起来（采样、oto、时长、pitchbend）；
+   - 当本 pass 的音素到齐（或超过数量/超时阈值），做**一次**整句合成：
+     a. **prompt = 本乐句用到的所有采样**（去重、按首次出现顺序；详见 §6）；
+     b. **target meta** = 音素序列 + 各音素时长 + pitchbend 解码出的 50fps F0（§5.3）；
+     c. 调常驻 `svs_serve`，拿 24k 整句 wav；
+     d. 重采样到 44.1k，按每个音素的目标时长切片，写各自的 `res-*.wav`；
+   - 每个音素调用返回它对应那一小段。
+3. `wavtool` 角色按包络/overlap 把切片拼接；OpenUtau 注册 PCM，播放/导出/波形/多轨
+   全部复用原版逻辑。
+4. 同一 pass 的第二次及以后调用直接命中缓存（按 §4.7 的键），不再打模型。
 
 ### 3.3 后端可替换性
 
@@ -208,98 +213,124 @@ mureka-synth 替换时需要新增（而不是修改）的能力位：`sample_ra
 
 ---
 
-## 4. OpenUtau 接入设计
+## 4. 接入设计（不 fork）：外部 resampler 协议 + 乐句批处理
 
-### 4.1 为什么不是"外部 UTAU resampler"
+### 4.1 约束：prompt 必须是"本乐句用到的所有采样"
 
-方案 C（把整句模型伪装成 resampler/wavtool 外部进程）在 melos 上被证明可行，但：
+这里的硬约束类似 F1 的技术规则：**送进模型的参考音频只能由本乐句用到的 UTAU 采样
+组成**，不能是任意挑选的"好听参考"，也不能掺外部音频。它有两个直接推论：
 
-- 协议粒度是**单音素/单音符**，乐句边界要靠 `temp.bat` 内容哈希去猜（melos 的做法），
-  我们没必要继承这个怪癖；
-- 每次调用是独立进程：模型加载 3.3s（或常驻服务的连接开销），逐音符往返不可接受；
-- 丢 `RenderPhrase` 里现成的 pitch 曲线/表达曲线/hash。
+1. **prompt 是确定的函数**：给定乐句的采样集合与音高/时长，prompt 唯一确定；
+   这使缓存、可审计性、音源版权边界都变干净（prompt 里的每一个声音都能追溯到音源文件）。
+2. **架构必须留在 UTAU 采样器协议里**。fork OpenUtau 改成 `IRenderer` 后，我们可以
+   自己"造"任意 prompt，规则就形同虚设；而外部 resampler 协议每次都只递给我们一个
+   "用到的采样"，**规则由架构保证**。此外 fork 要跟 OpenUtau 重构（本项目调研时上游
+   刚做过 Pipeline/SignalChain 重构），长期维护成本不划算。
 
-方案 C 只保留为 **1–2 天的冒烟验证**（证明声音能出来），主路径是方案 B。
+> 上一轮的"目标前 5s 拼接粗渲染"策略（E 组）在指标上同样只用音源采样，但它只用了
+> 乐句的**一部分**采样，不满足"所有用到的采样"；本页把它保留为对照，主路径改为 U 组。
 
-### 4.2 fork 与改动面（详见 [`research-openutau.md`](research-openutau.md) §11–12）
+### 4.2 协议事实（详见 [`research-hifisampler.md`](research-hifisampler.md) §2–§3）
 
-硬事实（OpenUtau `ca5096d`）：
+- **resampler**：13 个位置参数——`in, out, pitch(如 C#4), velocity, flags, offset,
+  length(durRequired), consonant, cutoff, volume, modulation, !tempo, pitchbase64`；
+- **wavtool**：4 个位置参数 + 11 个包络 token——`output, input, stp(skipOver),
+  ticks@tempo±corr, p1p2p3/v1..v4/overlap/p4/p5v5`；
+- 粒度是**每个音素一次**；乐句边界不在协议里，melos 用 `temp.bat` 的内容哈希
+  （expected_steps / batch_id = 文件字节 + mtime 的 FNV 哈希）识别；
+- pitchbend 是 `int12 Base64 + #N RLE + 5 tick 网格`，Akima 插值成连续 F0；
+- OpenUtau 侧**不需要改**：把 exe 放进 `Resamplers/`、`Wavtools/`，歌手包照常
+  （`character.txt`/`character.yaml` + `oto.ini` 指向音源 wav）。
 
-- 渲染器是硬编码 switch（`Render/Renderers.cs:62-82`），歌手类型是编译进 core 的
-  enum（`Ustx/USinger.cs:186`）→ **不可插件化，必须 fork**；
-- 音素器是插件（`DocManager.cs:142-153` 只注册 `Phonemizer`/`BatchEdit`）→
-  `MurekaPhonemizer` 可以晚点再做成独立 DLL；
-- 渲染器 id 是全局单例，不能存 per-singer 状态 → 状态放 `USinger`；
-- `IRenderer.Render(RenderPhrase)` 是唯一必须实现的渲染入口，最小实现参照
-  `Render/SineRenderer.cs:11-105`，最接近我们形态的是
-  `DiffSinger/DiffSingerRenderer.cs`（Layout/PhrasePadding/Render/磁盘缓存/24k→44.1k 都在里面）。
+### 4.3 组件与部署
 
-新增：`Ustx/USingerType.Mureka`、`Mureka/MurekaSinger.cs`、`Mureka/MurekaRenderer.cs`、
-`Mureka/MurekaClient.cs`（HTTP）、`Mureka/MurekaPhonemizer.cs`（可后置）；
-修改：`Renderers.cs` 3 处、`ClassicSingerLoader.cs`、`PackageRequirements.cs`、
-UI 3 行；歌手包不需要 oto.ini（照抄 DiffSinger 的 dummy oto 方案）。
+| 组件 | 角色 |
+|---|---|
+| `mureka-sampler.exe` | **双角色**：被当 resampler 调用时做乐句累积+整句合成+切片；被当 wavtool 调用时做包络/交叠（照 melos 的自识别方案） |
+| `mureka-serve` 管理 | 常驻 `svs_serve` 的拉起/健康检查/空闲退出（`--managed` 式，避免用户手动起服务） |
+| 歌手包 | 音源原样（oto.ini + wav）；另加 `mureka.yaml`（模型路径、phoneset、步数/cfg、默认声调、是否 U1/U2） |
+| 缓存目录 | `Cache/mureka/`：整句 wav、逐音素切片、prompt、meta、日志 |
 
-### 4.3 RenderPhrase → svs/v1 映射
+### 4.4 prompt 构造（规则版，U1/U2）
 
-| svs/v1 字段 | 来源 | 规则 |
+1. 从本乐句每个音素调用里取 `(采样 wav, oto offset/preutterance/cutoff/overlap, 时长, pitchbend)`；
+2. **去重**：同一个样本（同一 wav + 同一 alias）只进一次，按**首次出现顺序**排列；
+3. 取段：`[offset, offset+|cutoff|]`（本音源实测语义，见 §5.1），去静音、10ms 淡入、
+   60ms 淡出、逐段响度归一；
+4. 音高：**U1 = 保持录音原调**（B3/D#4/G#4，天然多音域参考）；**U2 = 每个采样移到它
+   首次出现的音符音高**（rubberband，保 formant）；
+5. 拼接：25ms 等功率交叠 + 0.5s 尾静音；总响度归一；
+6. 标注：每个采样一个 note（phoneme = alias→拼音→`zh_` token；duration = 实际音频时长；
+   note_pitch = 实际音高；f0 = 50fps 常数）。**标注与音频自洽**是硬要求。
+
+实测长度：6.7s 乐句 → 15 个采样 / 10.6s prompt；51s 乐句 → 40 个采样 / 27.5s prompt。
+更长的乐句需要分块（§4.6）。
+
+### 4.5 target meta 映射（协议输入 → svs/v1）
+
+| svs/v1 字段 | 来自协议 | 规则 |
 |---|---|---|
-| `target.meta.phoneme` | `phrase.phones[i].phoneme` | 每个 note 一个 **带声调的拼音 token**（`zh_zhi3`）；多音素 note 取韵母/音节；OOV 映射到最近音节并告警 |
-| `target.meta.duration` | `phone.durationMs/1000` | 秒，字符串，与 phoneme 等长；**用朴素左到右浮点求和**（差 1 帧的坑） |
-| `target.meta.note_pitch` | `phrase.notes[i].pitch` | melody 模式下被服务端置零；保留供 score 模式/自动移调 |
-| `target.meta.note_type` | note 类型 | 1=`<SP>`/休止，2=普通（第一版只用 1/2；3 语义待确认） |
-| `target.meta.f0` | `const pitch curve + vibrato` | **50 fps，每 20ms 一帧，与音频帧严格对齐**；UTAU 的 PB/颤音/滑音都折算到这里 |
-| `target.meta.time` | — | 服务端不读（保留可读性） |
-| `params.control` | 采样器配置 | **默认 `melody`**；无 F0 曲线时才退回 `score` |
-| `params.steps/cfg/cache` | 采样器配置 | 默认 32 / 3 / true |
-| `params.deterministic` | 交互模式 | 见 §4.5（当前实现是服务启动参数，需提升为请求参数） |
-| `prompt.audio/meta` | Prompt 管线 | 见 §6 |
-| `output.wav` | `Cache/mur-{hash}.wav` | 落盘即缓存（root 沙箱内） |
+| `phoneme` | 采样 alias（`- xiang_B3` → `xiang` → `zh_xiang4`） | 每 note 一个带声调 token；VC/VV alias 归到它所服务的 note；OOV 最近音节兜底 |
+| `duration` | `length`（durRequired，ms） | 秒；朴素左到右浮点求和（差 1 帧的坑） |
+| `note_pitch` | 音符音高 | melody 模式被服务端置零；保留供 score 回退 |
+| `note_type` | 休止/普通 | 1=`<SP>`，2=普通（3 语义待确认，第一版不用） |
+| `f0` | **pitchbend base64 + RLE + tempo** | 解码成 5 tick 网格 → Akima 插值 → 50fps 采样；未发声帧写 0 |
+| `control` | 配置 | **默认 `melody`**（实验：97% vs 88%） |
+| `params` | 配置 | steps 32 / cfg 3 / cache true / deterministic（交互模式开） |
 
-`head`/`tail` 用 `<SP>` note 表达：`head=40ms`、`tail=80ms`（DiffSinger 用 8+8 帧的
-量级），让输出长度 ≈ `Layout.estimatedLengthMs`。
+### 4.6 时间、采样率、量化、分块
 
-### 4.4 时间、长度、重采样
+- 服务端输出 = `frames*480` 样本（20ms 量化）；OpenUtau 传输域 44.1k；
+- 切片点按"每音素目标时长"累积，但**必须对齐到输出样本**：先算累积样本下标，
+  再做 24k→44.1k（整句一次重采样），最后按 `round(ms*44.1)` 处切；避免逐片重采样
+  带来的接缝误差；
+- **分块**：一个渲染 pass 可能包含整首歌（51s 例曲的 prompt 已 27.5s）。规则要求
+  "用到的所有采样"，天然会随乐句变长而变长。策略：把 pass 切成 8–15s 的窗口（按音符
+  边界切，带 0.3–0.5s 上下文），每窗口内按规则构造 prompt、独立合成、边界等功率交叠；
+  每个窗口独立缓存；
+- 20ms 量化误差最大 20ms → wavtool 拼接侧用 `ticks` 对齐，切片长度按目标样本数
+  裁剪/补零。
 
-- 服务端输出长度 = `frames*480`（20ms 量化，`frames = int(Σdur*50)`）；
-- OpenUtau 传输域是 44100（`SignalChain/SampleSlot.cs:45-46`）→ 渲染器内重采样
-  （先重采样再裁剪，参照 `DiffSingerRenderer.cs:529-533`）；
-- `Layout.estimatedLengthMs` 先按 20ms 向上取整，渲染后裁剪/补零到
-  `round(estimatedLengthMs*44.1)` 个样本，保证槽位/导出/波形一致；
-- 不要假设"请求 500ms 就得到 500ms"：量化误差最大 20ms。
+### 4.7 缓存与确定性
 
-### 4.5 缓存与确定性
+- 缓存键 = `hash(singer_id, 逐个采样的路径+alias+oto, 逐音素 duration, pitchbend 串,
+  tempo, flags, steps/cfg/seed, 模型指纹, 采样器版本)`；
+- 由于 prompt 由采样集合决定，**键里天然覆盖了 prompt 内容**（不需要单独存 prompt 指纹）；
+- 交互模式必须 `deterministic`（代价 2.4–3.0×），否则同一响应两次渲染 mel 余弦
+  0.9993 → 编辑时音色"呼吸"；
+- 磁盘缓存放 `Cache/mureka/`，文件名带 pass 哈希前缀，提供"只清 Mureka 缓存"入口。
 
-- 引擎每个渲染 pass 都会对所有乐句调 `Render`，**没有 hash 跳过**
-  （`UPart.cs:416-425`）→ 渲染器必须自己做磁盘缓存；
-- 缓存键 = `phrase.hash`（XXH64，已含 singer/renderer/wavtool/timeAxis.Timestamp/
-  phone.hash/曲线）+ steps + cfg + seed + **prompt 指纹**（prompt wav+meta 的哈希）；
-- 交互模式必须 `deterministic:true`，否则同一乐句两次渲染有微小差异
-  （实测默认模式两次运行的 mel 余弦 0.9993，波形余弦 0.9917 → 音色会"呼吸"）；
-- 改 BPM 会让 `timeAxis.Timestamp` 变化 → 全工程缓存失效（可接受）；
-- 缓存目录只增不减 → 文件名前缀 `mur-`，提供"只清 Mureka 缓存"入口。
+### 4.8 风险
 
-### 4.6 线程、并发、取消
+| # | 风险 | 缓解 |
+|---|---|---|
+| 1 | `temp.bat` 识别是"民间协议"，上游改动会破 | 抄 melos 的 6 级判定与 12 参折叠兼容；识别失败时退化为逐音素（质量降级但可用）|
+| 2 | 42 个字符错位 / 参数缺失（melos 踩过） | 严格解析 + 单测回放 melos 的兼容样例 |
+| 3 | 无 `RenderPhrase` 的表达式曲线 | 第一版只做音高/时长/包络；DYN/PITD 等放 P2 |
+| 4 | 报错没有 UI 通道 | 全部写 `Cache/mureka/last-error.log` + 退出码；wavtool 输出静音而不是崩 |
+| 5 | 长乐句 prompt 过长 | 分块（§4.6），窗口 8–15s |
+| 6 | 44.1k 与 20ms 量化接缝 | 整句重采样 + 样本级切片 + wavtool ticks 对齐 |
+| 7 | 多目录音源（本音源 5 个子目录/3 音阶） | 用 `character.yaml` 的 subbanks 打包；oto 多目录是 OpenUtau 支持的歌手包特性 |
+| 8 | 服务崩溃 | 独立进程 + 健康检查 + 重启；渲染器侧超时反悔 |
+| 9 | 许可证 | 音源与合成音频不进 git；样本器代码 MPL-2.0，OpenUtau 侧零改动 |
 
-- 引擎对乐句**串行** `Render(...).Wait()`（`RenderEngine.cs:364-449`），与服务端
-  单 GPU 串行天然匹配；
-- 渲染器加全局 `lock`，避免预渲染 pass 与播放 pass 叠；
-- 服务端 503 busy → 退避重试；
-- `Render` 在后台线程；UI 线程只调 `SupportsExpression`/`GetSuggestedExpressions`/
-  `ShouldMergePhrases`/`PhrasePadding`，必须 O(1)、不可阻塞。
-
-### 4.7 性能预算（实测，RTX 2070）
+### 4.9 性能预算（实测，RTX 2070）
 
 | 场景 | 时长 | 墙钟 | 说明 |
 |---|---|---|---|
-| 6.7s 例曲 | 335 帧 | **1.7–2.6s** | 含 prompt 编码 |
-| 51s 例曲 | 2547 帧 | **8.5–10.9s** | denoise 8.2–8.6s，vocoder 0.25s |
-| 模型加载 | — | 24s（一次性）| 必须常驻 |
+| 6.7s 例曲 | 335 帧 | **1.7–2.4s** | 含 prompt 编码 |
+| 51s 例曲 | 2547 帧 | **8.5–11.3s** | denoise 8.2–8.6s，vocoder 0.25s |
+| 模型加载 | — | 24s（一次性）| 常驻 |
 | 缓存命中 | — | 文件读 ≈ 0 | 交互流畅的关键 |
 
-对 UTAU 编辑的启示：单乐句（通常 5–30s）首次渲染 2–8s 可接受；编辑时靠缓存 +
-可选的"低步数预渲染"（steps 8–12）先出粗声，空闲后再补高质量。
+对 UTAU 编辑的启示：8–15s 窗口首次 2–4s 可接受；编辑时靠缓存 + 可选低步数预渲染
+（steps 8–12）先出粗声。
 
----
+### 4.10 什么时候才考虑 fork
+
+只有当上游愿意接受 PR、或必须要访问 `RenderPhrase` 的表达式曲线/多轨上下文时才考虑。
+届时可以把本节的协议层换成 `IRenderer`，prompt 规则与采样器逻辑不变——两者的分界线
+就是 §4.4/§4.5 这层"用到的采样 → prompt/meta"的映射。
 
 ## 5. 前端数据映射（UTAU/CVVC → 模型条件）
 
@@ -330,12 +361,18 @@ UI 3 行；歌手包不需要 oto.ini（照抄 DiffSinger 的 dummy oto 方案�
 ### 5.3 pitch 曲线 → F0（50 fps）
 
 UTAU/OpenUtau 的音高 = 音符音高 + pitchbend（5 tick 网格，cents）+ vibrato +
-portamento。采样器的职责是把这条曲线**逐 20ms 采样**成 `f0` 字符串：
+portamento。**不 fork 时这些信息都在 resampler 参数里**：第 13 个参数是
+`pitchbase64`（int12 Base64 + `#N` RLE，见 [`research-hifisampler.md`](research-hifisampler.md) §7）。
+采样器的职责是把这条曲线**逐 20ms 采样**成 `f0` 字符串：
 
-1. 用与 `phrase.pitches[]` 相同的 cents 曲线（OpenUtau 已经合成好 PB+vibrato+PITD）；
-2. 按 `ticks→ms→帧号` 重采样到 50 fps（线性/三次插值，注意帧中心对齐）；
+1. 先按协议的 5 tick 网格解出 cents 曲线（base64 → int12 有符号 → RLE 展开 → 补 0）；
+2. 叠加音符基音高、tempo 换算成时间轴，再用 Akima/线性插值重采样到 50 fps
+   （注意帧中心对齐）；
 3. 未发声帧（休止、`<SP>`）写 `0.0`；
 4. 声调边界处保留滑音（这是 UTAU 的手工表情，不要量化掉）。
+
+> fork 路线（P3 备选）里等价的信息在 `RenderPhrase.pitches[]`（5 tick 一格、cents，
+> 已叠加 PB+vibrato+PITD），不需要自己解码。
 
 > 为什么不能只发 MIDI：`score` 模式的 note_pitch 是**每音一个离散值**，模型只好自己
 > 编造滑音/颤音，即使按官方语义去掉 f0，实测音高跟随也只有 87.7%；`melody` 模式用
@@ -388,9 +425,11 @@ portamento。采样器的职责是把这条曲线**逐 20ms 采样**成 `f0` 字
 | S1 | 单个韵母长音（a，B3） | 1.2s | 音色上界探针，最省 |
 | S2 | 代表性音节库（36 个音节，B3/D#4） | 13–14s | 覆盖全韵母，稳定 |
 | S3 | 按目标音节顺序、定音高拼接 | 6.4s | 内容相关但无旋律 |
-| S4a | **目标前 N 秒的拼接粗渲染**（传统引擎思路） | 2–7s | 最贴训练分布 |
+| S4a | **目标前 N 秒的拼接粗渲染**（传统引擎思路） | 2–7s | 最贴训练分布（上一轮最优，非规则组）|
 | S4b | 整段目标当 prompt（负对照） | 8.4s | 内容泄漏风险 |
 | S5 | 多音阶音节库（B3/D#4/G#4 混排） | ~14s | 判别性实验：跨音域参考是否有益 |
+| **U1** | **本乐句用到的所有采样、去重、原音高（规则版）** | 10.6 / 27.5s | **主路径**；天然多音域、可审计 |
+| **U2** | 同 U1，但每个采样移到首次出现音符的音高 | 10.6 / 27.5s | 规则版 + 目标音高对齐 |
 
 ### 6.3 实验结果（同一 target，melody/score 对照）
 
@@ -412,37 +451,53 @@ MFCC 均值/方差余弦（越大越像）。
 > 规避：score 模式不写 f0（`score_to_meta.py` 默认、`build_prompt.py --omit-f0`）。
 > 采样器用 melody，不受影响；是否修 C++ 列为 P2。
 
-6.7s 短例曲（`zh_target.json`）上的策略横比（score 模式，音高指标受模式拖累，
-主要看相对音色/稳定性）：
+6.7s 短例曲（`zh_target.json`）上的策略横比（第一轮为 score 模式；第二轮 U 组为 melody）：
 
-| 参考 | 长度 | ±50c | 中位音分 | MFCC 余弦 |
-|---|---|---|---|---|
-| S1 单韵母 | 1.2s | 66.1% | 33.3 | 0.628 |
-| S2 音节库 | 14.0s | 68.8% | 28.4 | 0.720 |
-| S3 顺序定音高 | 6.4s | 65.1% | 29.6 | 0.532 |
-| S4a 前 2.2s | 3.4s | 72.2% | 26.0 | 0.736 |
-| S4a 前 5s | 6.7s | 69.3% | 29.4 | 0.733 |
-| S4a 整段 8.4s | 8.4s | 68.4% | 31.4 | 0.576 |
+| 参考 | 长度 | 模式 | ±50c | 中位音分 | MFCC 余弦 |
+|---|---|---|---|---|---|
+| S1 单韵母 | 1.2s | score | 66.1% | 33.3 | 0.628 |
+| S2 音节库 | 14.0s | score | 68.8% | 28.4 | 0.720 |
+| S3 顺序定音高 | 6.4s | score | 65.1% | 29.6 | 0.532 |
+| S4a 前 2.2s | 3.4s | melody | 94.5% | 7.5 | 0.749 |
+| S4a 整段 8.4s | 8.4s | score | 68.4% | 31.4 | 0.576 |
+| **U1 规则版·原音高** | 10.6s | melody | 92.9% | 7.9 | 0.673 |
+| **U2 规则版·移调** | 10.6s | melody | 94.3% | 7.9 | 0.615 |
+
+**第二轮（规则版 U 组）在 51s 例曲上：**
+
+| 参考 | 长度 | ±50c | 中位音分 | MFCC 余弦 | 墙钟 |
+|---|---|---|---|---|---|
+| **U1 所有用到的采样·原音高** | 27.5s | **97.1%** | 7.8 | **0.906** | 11.1s |
+| **U2 所有用到的采样·移调** | 27.5s | 97.0% | 7.5 | **0.918** | 11.3s |
+| E5 自身前 5s（上一轮最优，非规则组） | 7.2s | 97.2% | 7.7 | 0.887 | 9.1s |
 
 **结论**：
 
-1. **S4a（目标前缀粗渲染）是质量最好的策略**：音高跟随、音色相似度、稳定性都最好；
-   2–7s 都可行，5s 左右性价比最高；
-2. **单韵母/整段目标都明显更差**：前者音色信息不足，后者内容泄漏 + 注意力开销；
-3. **模式比参考更关键**：melody 96–97% vs score 68%；
-4. 参考过短（<2s）或过长（>10s）都不划算；建议 3–7s + 尾部 0.5s 静音；
-5. 参考音频要做**响度归一**（-20 dBFS RMS 左右）和**去静音**，否则模型把电平和
-   底噪一起搬。
+1. **规则版 U1/U2 成立**：在 51s 例曲上音高跟随与上一轮最优持平（97.1/97.0% vs 97.2%），
+   音色相似度更高（0.906/0.918 vs 0.887）——"用到的所有采样"本身就是很好的音色参考，
+   而且天然覆盖多音域（首个音高落在 B3/D#4/G#4 的采样各自保留原调）。
+2. **短例曲上规则版略低**（92.9/94.3% vs 94.5%），因为短句只有 15 个采样、且大多落在
+   B3 区，单音域参考信息量不如"按目标时值粗渲染"。仍属可用范围。
+3. **U1 vs U2**：长句上 U2 音色略高、音高相同；短句上 U1 音色更高但 U2 音高更准。
+   第一版默认 **U1（原音高）**，因为不改音高 = 完全忠实采样，符合规则精神；U2 作为配置项。
+4. **模式比参考更关键**：melody 92–97% vs score 68–88%。
+5. 参考音频要做**响度归一**和**去静音**；长乐句要分块（§4.6）。
+6. 单韵母/整段目标都明显更差：前者音色信息不足，后者内容泄漏 + 注意力开销。
 
-### 6.4 采样器里的两种 prompt 模式
+**对比 demo 页**（仿 mureka-synth demo：参考音频 + MIDI 可视化 + 结果）：
+`out/phase2/demo/index.html`（本地生成，不进 git）。
 
-| 模式 | prompt 来源 | 用途 | 代价 |
+### 6.4 采样器里的 prompt 策略
+
+| 模式 | prompt 来源 | 用途 | 备注 |
 |---|---|---|---|
-| **交互（默认）** | 每歌手**固定** prompt（多音阶音节库，≈10s） | 编辑时音色稳定、缓存友好 | 质量略低（MFCC 0.881 vs 0.887）|
-| **高质量导出** | 用传统拼接现渲目标前 5s | 最终导出 | 每次重算 prompt（约 0.5s）|
+| **U1（默认）** | 本乐句用到的所有采样，去重、首次出现顺序、**原音高** | 主路径 | 完全忠实采样，天然多音域 |
+| U2（配置） | 同 U1，但每个采样移到首次出现音符的音高 | 目标音域比较极端时 | 多一次 rubberband 变调 |
+| E5（对照/回退） | 目标前 5s 的拼接粗渲染 | 规则放宽或做 A/B 时 | 上一轮最优，非规则组 |
 
-固定 prompt 的意义：OpenUtau 每次编辑重渲整句，如果 prompt 随目标变化，音色会
-跟着"漂"；固定 prompt + 句级缓存可以把"编辑一致性"做到可用。
+因为 prompt 随乐句的采样集合变化，**缓存键里天然包含 prompt 内容**（§4.7），
+不需要"每歌手固定 prompt"；编辑一致性靠 `deterministic` + 键级缓存保证。
+长乐句按 §4.6 分块，每块的 prompt 只由该块用到的采样组成。
 
 ### 6.5 参考音频管线的交付物
 
@@ -474,7 +529,7 @@ MFCC 均值/方差余弦（越大越像）。
 
 建议在 `svs/v1` 之外新增一个**会话式**接口（`/v1/prepare` + `/v1/render`），
 把 prompt 编码与逐句生成分开（照 melos `/phrase/prepare` + `/phrase/wavtool` 的思路），
-这是 P2 的性能优化，不影响本阶段的 renderer 形态。
+这是 P2 的性能优化，不影响本阶段的外部采样器形态。
 
 ---
 
@@ -482,24 +537,24 @@ MFCC 均值/方差余弦（越大越像）。
 
 | # | 风险/问题 | 影响 | 缓解 |
 |---|---|---|---|
-| 1 | 交互一致性：默认不逐位可复现 | 编辑时音色呼吸 | deterministic + 固定 prompt + 句级缓存（§4.5）|
-| 2 | 24k vs OpenUtau 44.1k | 高频缺失、重采样误差 | 渲染器内高质量重采样；终局换 44.1k 后端 |
-| 3 | 20ms 帧量化 | 槽位/导出对不齐 | Layout 向上取整 + 渲染后裁剪/补零 |
-| 4 | 长乐句推理时间 | 播放/编辑卡顿 | 缓存 + 低步数预渲染；单乐句建议 <30s |
-| 5 | 声调默认值（5/1）未定 | 中文听感 | A/B 实验后定默认 |
-| 6 | 7 个音节无 SoulX token | OOV | 最近音节兜底 + UI 警告 |
-| 7 | `note_type=3` 语义未知 | 长音/连音渲染 | 第一版只用 1/2，官方 meta 对照回归 |
-| 8 | 音源许可 | 不能再分发/商用 | 音源与合成音频都不进 git；文档标注来源与规约 |
-| 9 | 参考音频的"内容泄漏" | 高音质模式可能复刻拼接 artifact | 限制 prompt 为前 5s；负对照实验已记录 |
-| 10 | mureka-synth 未开源 | 契约可能不匹配 | 只依赖 `svs/v1` 外部行为 + `PromptSpec` 能力协商 |
-| 11 | Vulkan 非确定性 kernel | 与 §1 同源 | deterministic 模式（2.4–3.0× 慢）|
-| 12 | OpenUtau 上游重构 | fork 维护成本 | 新代码独立命名空间，便于 rebase/PR |
+| 1 | `temp.bat` 乐句识别是民间协议 | 上游改动即破 | 抄 melos 的判定与 12 参折叠兼容；失败退化逐音素 |
+| 2 | 交互一致性：默认不逐位可复现 | 编辑时音色呼吸 | deterministic + 采样集合缓存键（§4.7）|
+| 3 | 24k vs OpenUtau 44.1k | 高频缺失、重采样误差 | 整句重采样 + 样本级切片；终局换 44.1k 后端 |
+| 4 | 20ms 帧量化 | 接缝/导出对不齐 | 切片点按样本对齐 + wavtool ticks |
+| 5 | 长乐句 prompt 变长 | 推理变慢 | 分块（8–15s 窗口）+ 缓存 |
+| 6 | 声调默认值（5/1）未定 | 中文听感 | A/B 实验后定默认 |
+| 7 | 7 个音节无 SoulX token | OOV | 最近音节兜底 + 日志警告 |
+| 8 | `note_type=3` 语义未知 | 长音/连音渲染 | 第一版只用 1/2，官方 meta 对照回归 |
+| 9 | VC/VV 采样在 prompt 里的标注 | prompt 与 target 语义对齐 | 第一版把 CV/VC 合并成一个 note 区间；后续按 alias 精确标注 |
+| 10 | 音源许可 | 不能再分发/商用 | 音源与合成音频都不进 git；标注来源与规约 |
+| 11 | mureka-synth 未开源 | 契约可能不匹配 | 只依赖 `svs/v1` 外部行为 + `PromptSpec` 能力协商 |
+| 12 | Vulkan 非确定性 kernel | 编辑一致性 | deterministic 模式（2.4–3.0× 慢）|
 
 **待确认**（需要听感/更多实验）：
 
-- 声调默认值；参考音频里要不要加轻微颤音/力度变化；多音阶 prompt 是否真的更好；
-- head/tail 用 `<SP>` 的时长分布（40/80ms 是拍脑袋起点）；
-- F0 帧对齐基准（帧中心 vs 帧起点）；
+- 声调默认值；U1 vs U2 听感；长乐句分块窗口大小；
+- VC/VV 采样在 prompt 里怎么标注最自洽；
+- pitchbend 解码后的 F0 帧对齐基准（帧中心 vs 帧起点）；
 - 英文/粤语支持（token 已存在）。
 
 ---
@@ -508,10 +563,10 @@ MFCC 均值/方差余弦（越大越像）。
 
 | 阶段 | 内容 | 验收 |
 |---|---|---|
-| **P0（1–2 天）** | 冒烟：外部 resampler 壳 + 固定 prompt + 单 note 调 `svs_serve` | OpenUtau 里能听到 SVS 声音 |
-| **P1（3–5 天，主路径）** | fork + `MurekaSinger/Renderer` + `Layout`/`Render`/磁盘缓存/44.1k + `MurekaPhonemizer` | 单乐句连续播放；改音符只重渲相关乐句；能导出整曲 wav |
-| **P2（3–5 天）** | F0 曲线映射（PB/vibrato）、deterministic、head/tail 调参、OOV/声调策略、高质量 prompt 模式 | 编辑-播放循环无卡顿；与官方 meta 对拍 |
-| **P3（可选）** | P/Invoke 后端、上游 PR、多语言、`LoadRenderedPitch` 回填 | — |
+| **P0（1–2 天）** | 冒烟：resampler/wavtool 双角色 exe + 服务拉起 + 单音素调 `svs_serve` | OpenUtau 里能听到 SVS 声音 |
+| **P1（3–5 天，主路径）** | `temp.bat` 乐句识别 + 累积/切片 + 规则版 prompt（U1/U2）+ 缓存 + 44.1k；多目录音源打包 | 单乐句连续播放；改音符只重渲相关窗口；能导出整曲 wav |
+| **P2（3–5 天）** | pitchbend→F0 精确映射、VC/VV 标注、分块与接缝、deterministic、OOV/声调策略 | 编辑-播放循环无卡顿；与官方 meta 对拍 |
+| **P3（可选）** | 会话式 prepare/render、低步数预渲染、多语言、上游 PR 评估 | — |
 
 ---
 
@@ -522,9 +577,10 @@ MFCC 均值/方差余弦（越大越像）。
 | 设计（本文） | `docs/phase2/DESIGN.md` |
 | 调研 | `docs/phase2/research-{openutau,hifisampler,landscape}.md`、`voicebank-inventory.md`、`svs-meta-format.md` |
 | 实验报告 | `docs/phase2/EXPERIMENTS.md` |
-| 工具 | `tools/build_prompt.py`（参考音频构造）、`tools/score_to_meta.py` + `tools/test_score_to_meta.py`（score→meta）、`tools/vb_inventory.py`（音源清单） |
-| 听感包 | `out/phase2/listen/`（16-bit 归一化，含 manifest；**不进 git**） |
-| 复现脚本 | `_research/phase2-exp/`（实验、评测、确定性检查；不进 git） |
+| 工具 | `tools/build_prompt.py`（参考音频构造，含规则版 `--used-samples`）、`tools/score_to_meta.py` + `tools/test_score_to_meta.py`（score→meta）、`tools/vb_inventory.py`（音源清单） |
+| 听感包 | `out/phase2/listen/`（18 段，16-bit 归一化；**不进 git**）|
+| 对比 demo 页 | `out/phase2/demo/index.html`（仿 mureka-synth demo：参考音频 + MIDI 钢琴卷帘/F0 + 结果对比；**不进 git**）|
+| 复现脚本 | `_research/phase2-exp/`（实验、评测、确定性检查、demo 生成；不进 git） |
 
 ---
 

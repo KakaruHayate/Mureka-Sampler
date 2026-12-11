@@ -387,6 +387,7 @@ def build(args):
         durs = [float(x) for x in seg["duration"].split()]
         pitches = [int(x) for x in seg["note_pitch"].split()]
         acc = 0.0
+        seen = set()
         for tok, dur, pitch in zip(toks, durs, pitches):
             acc += dur
             if args.max_sec and acc > args.max_sec:
@@ -396,7 +397,21 @@ def build(args):
             syl = token_to_syllable(tok)
             if syl is None:
                 continue
-            items.append(dict(syllable=syl, pitch=pitch, token=tok, target_dur=dur))
+            if args.used_samples:
+                # Rule: the prompt is *the samples this phrase actually uses*.
+                # One entry per distinct sample (= syllable), in order of first use.
+                if syl in seen:
+                    continue
+                seen.add(syl)
+                natural = args.used_pitch == "natural"
+                items.append(dict(syllable=syl,
+                                  pitch=(None if natural else pitch),
+                                  take_hint=pitch, token=tok, target_dur=dur,
+                                  natural=natural))
+                if args.used_limit and len(items) >= args.used_limit:
+                    break
+            else:
+                items.append(dict(syllable=syl, pitch=pitch, token=tok, target_dur=dur))
     else:
         if args.syllables_file:
             syls = []
@@ -430,7 +445,8 @@ def build(args):
     tmpdir = tempfile.mkdtemp(prefix="mureka_prompt_")
     try:
         for it in items:
-            take = pick_take(by_alias, it["syllable"], it["pitch"], suffixes, args.take_rule)
+            hint = it.get("take_hint", it["pitch"])
+            take = pick_take(by_alias, it["syllable"], hint, suffixes, args.take_rule)
             if take is None:
                 sys.stderr.write("  ! no oto entry for syllable %r, skipped\n" % it["syllable"])
                 continue
@@ -439,9 +455,15 @@ def build(args):
                                      target_rms_db=args.target_rms_db)
             if len(unit44) < int(0.03 * SRC_SR):
                 continue
-            semi = it["pitch"] - take_midi
+            if it.get("natural"):
+                # keep the recorded pitch: no pitch shift, no time stretch
+                semi = 0.0
+                out_pitch = float(take_midi)
+            else:
+                semi = it["pitch"] - take_midi
+                out_pitch = float(it["pitch"])
             tempo = 1.0
-            if args.fit_duration and it["target_dur"]:
+            if args.fit_duration and it["target_dur"] and not it.get("natural"):
                 natural = len(unit44) / float(SRC_SR)
                 tempo = max(0.5, min(2.0, natural / it["target_dur"]))
             y = pitch_shift_24k(unit44, SRC_SR, semi, use_formant=not args.no_formant,
@@ -454,8 +476,10 @@ def build(args):
                     fo = min(len(y), int(60 * SR_OUT / 1000.0))
                     y[-fo:] *= np.linspace(1.0, 0.0, fo, dtype=np.float32)
             units.append(y)
-            kept.append(dict(item=it, alias=alias, take_midi=take_midi,
-                             tag="%s@%d" % (it["syllable"], it["pitch"])))
+            kitem = dict(it)
+            kitem["pitch"] = out_pitch
+            kept.append(dict(item=kitem, alias=alias, take_midi=take_midi,
+                             tag="%s@%.1f" % (it["syllable"], out_pitch)))
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
@@ -492,7 +516,7 @@ def build(args):
     if tail > 0:
         durations.append(tail / float(SR_OUT))
     tokens = [k["item"]["token"] for k in kept]
-    pitches = [k["item"]["pitch"] for k in kept]
+    pitches = [int(round(k["item"]["pitch"])) for k in kept]
     types = ["2"] * len(kept)
     syls = [k["item"]["syllable"] for k in kept]
     if tail > 0:
@@ -568,6 +592,14 @@ def main(argv=None):
     ap.add_argument("--fit-duration", action="store_true",
                     help="time-stretch each unit to its score note duration")
     ap.add_argument("--take-rule", choices=["nearest", "map"], default="nearest")
+    ap.add_argument("--used-samples", action="store_true",
+                    help="prompt = the distinct samples this phrase uses, in first-use order "
+                         "(the 'F1-like' rule: only the used samples may feed the model)")
+    ap.add_argument("--used-pitch", choices=["natural", "target"], default="natural",
+                    help="for --used-samples: keep recorded pitch, or shift to the note pitch")
+    ap.add_argument("--used-limit", type=int, default=0,
+                    help="cap the number of used samples (0 = all; results stay rule-abiding "
+                         "only for 0)")
     ap.add_argument("--unit-max-ms", type=float, default=700)
     ap.add_argument("--xfade-ms", type=float, default=25)
     ap.add_argument("--tail-silence-ms", type=float, default=0.0,

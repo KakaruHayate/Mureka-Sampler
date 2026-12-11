@@ -7,7 +7,7 @@
 - 测试谱面（均为官方 example，未改动）：
   - 短：`_research/sv-research/SoulX-Singer/example/audio/zh_target.json`（6.7s，20 notes）
   - 长：`build/ref/target_meta.json`（= example/audio/music.json，50.9s，86 notes）
-- 音源：东方栀子 Era CVVCHN -酹颜-（三音阶 CVVC，B3/D#4/G#4；本地 `data/voicebanks/`，不进 git）
+- 音源：东方栀子 Era CVVCHN -酡颜-（三音阶 CVVC，B3/D#4/G#4；本地 `data/voicebanks/`，不进 git）
 
 > 作为后续章节的 "实验 A/B/C/D/S"，代码与中间产物在 `_research/phase2-exp/`（不进 git）；
 > 听感包在 `out/phase2/listen/`（16-bit 归一化，不进 git）。
@@ -111,6 +111,56 @@
 
 ---
 
+## 4.5 第二轮：规则版 prompt（"本乐句用到的所有采样"）
+
+背景：决定不 fork OpenUtau，改走 UTAU 外部 resampler 协议；架构约束是
+**prompt 必须由本乐句用到的所有采样组成**（类似 F1 的技术规则）。用
+`tools/build_prompt.py --used-samples` 实现：
+
+- 从目标 meta 取音素序列 → 每个音节取它的 CV 采样（`- X_音高后缀`）；
+- **去重**（同一样本只出现一次）、按**首次出现顺序**排列；
+- **U1**：保持录音原音高（本句首次出现音高落在 B3/D#4/G#4 的采样各自保留原调）；
+- **U2**：每个采样用 rubberband 移到它首次出现的音符音高（保 formant）；
+- 25ms 等功率交叠 + 0.5s 尾静音 + 响度归一。
+
+实测规模：6.7s 乐句 → **15 个采样 / 10.6s**；51s 乐句 → **40 个采样 / 27.5s**。
+
+**短例曲（6.7s，melody 模式）：**
+
+| 参考 | 长度 | ±50c | 中位音分 | MFCC | 墙钟 |
+|---|---|---|---|---|---|
+| U1 规则版·原音高 | 10.6s | 92.9% | 7.9 | 0.673 | 2.4s |
+| U2 规则版·移调 | 10.6s | 94.3% | 7.9 | 0.615 | 2.2s |
+| E1 目标前 2.2s（上一轮最优，非规则组） | 3.4s | 94.5% | 7.5 | 0.749 | 1.7s |
+| score 对照（去 f0） | 3.4s | 77.1% | 16.8 | 0.773 | 1.7s |
+
+**51s 例曲（melody 模式）：**
+
+| 参考 | 长度 | ±50c | 中位音分 | MFCC | 墙钟 |
+|---|---|---|---|---|---|
+| **U1 规则版·原音高** | 27.5s | **97.1%** | 7.8 | **0.906** | 11.1s |
+| **U2 规则版·移调** | 27.5s | 97.0% | 7.5 | **0.918** | 11.3s |
+| E5 自身前 5s（上一轮最优，非规则组） | 7.2s | 97.2% | 7.7 | 0.887 | 9.1s |
+| score 对照（去 f0） | 7.2s | 87.7% | 12.8 | 0.904 | 9.4s |
+
+结论：
+
+1. **规则版可用**：51s 例曲音高跟随与上一轮最优持平，音色相似度更高
+   （0.906/0.918 vs 0.887）——"用到的所有采样"本身就是很好的音色参考；
+   U1 原调还天然覆盖了 B3/D#4/G#4 三个音域。
+2. **短句上规则版略低**（92.9/94.3% vs 94.5%）：短句只有 15 个采样、多数落在 B3 区，
+   单音域参考的信息量不如"按目标时值粗渲染"。仍属可用范围。
+3. **U1 vs U2**：长句 U2 音色略高、音高相同；短句 U1 音色更高、U2 音高更准。
+   第一版默认 **U1（原音高）**（完全忠实采样，符合规则精神），U2 作为配置项。
+4. 代价：长句 prompt 27.5s 使墙钟从 9.1s 涨到 11.1s；实际接入时需要按设计文档 §4.6
+   分块（8–15s 窗口），每块 prompt 只由该块采样组成。
+
+**仿 mureka-synth 的对比 demo 页**：`out/phase2/demo/index.html`
+（参考音频 + MIDI 钢琴卷帘/F0 曲线 + 方波曲谱预听 + 结果对比 + 指标，本地生成不进 git）。
+生成脚本 `_research/phase2-exp/make_demo_page.py`。
+
+---
+
 ## 5. 可复现命令
 
 ```powershell
@@ -120,11 +170,19 @@ build\svs\svs_serve.exe --model models\svs-f16.guq.gguf `
 
 # 1) 造参考音频（示例：目标前 5s 的拼接粗渲染 + 0.5s 尾静音）
 python tools\build_prompt.py `
-  --bank "data\voicebanks\东方栀子_Era_CVVCHN -酹颜-" --bank-sub "- cv" `
+  --bank "data\voicebanks\东方栀子_Era_CVVCHN -酡颜-" --bank-sub "- cv" `
   --score build\ref\target_meta.json --fit-duration --unit-max-ms 900 `
   --max-sec 5 --tail-silence-ms 500 `
   --out-wav _research\phase2-exp\out\prompt_demo.wav `
   --out-meta _research\phase2-exp\out\prompt_demo.json
+
+# 1b) 规则版（本乐句用到的所有采样；U1 原音高 / U2 移到首次出现音高）
+python tools\build_prompt.py `
+  --bank "data\voicebanks\东方栀子_Era_CVVCHN -酡颜-" --bank-sub "- cv" `
+  --score build\ref\target_meta.json --used-samples --used-pitch natural `
+  --tail-silence-ms 500 `
+  --out-wav _research\phase2-exp\out\prompt_used.wav `
+  --out-meta _research\phase2-exp\out\prompt_used.json
 
 # 2) 合成（melody 模式；target 用 example 谱面）
 python -c "import sys; sys.path.insert(0,'_research/phase2-exp'); import synth; \
