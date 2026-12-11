@@ -359,6 +359,48 @@ capped 移调、不拉伸）。
 
 ---
 
+## 4.11 第八轮：V6（动态与 BS.1770 响度归一，参照 LoudnessProcess）
+
+反馈："V5 质量很好，但是动态明显不太对，参考 LoudnessProcess，最后输出的时候归一化一下。"
+
+诊断出三件事：
+
+1. 之前每个 unit 都被 **RMS 归一到 -20 dBFS**（`build_cvvc_prompt` 里的逐段 level 处理），
+   同一句话里每个字的电平被拉平——这正是"动态不对"的来源；
+2. prompt 整体只有约 **-14.6 / -13.9 LUFS**，而官方 example `prompt_24k.wav` 实测
+   **-20.7 LUFS**（约偏热 6 dB）；prompt 偏热会让模型输出也跟着偏热；
+3. 模型输出完全未归一：51 s 例曲曾到 **+9.5 dBTP / -7.4 LUFS**（会削波）。
+
+修正（V6）：
+
+- 去掉逐 unit RMS 归一，保留采样相对动态；
+- prompt 完成后**一次性**按 ITU-R BS.1770 gated integrated loudness 归一到 **-20.7 LUFS**，
+  加 **-2 dBTP** 真峰值限制（`tools/loudness.py`，数学参照
+  [LoudnessProcess](https://github.com/KakaruHayate/LoudnessProcess)，MIT）；
+- 生成结果用 `tools/normalize_loudness.py` 归一到 **-16 LUFS / -1.5 dBTP** 再交付。
+
+结果（melody）：
+
+| 用例 | 参考 | prompt 响度 | 输出响度（归一前） | 输出（归一后） | ±50c | 中位音分 | MFCC |
+|---|---|---|---|---|---|---|---|
+| 6.7s | **V6（默认）** | -20.7 LUFS | -22.3 LUFS | -16.0 LUFS / -1.5 dBTP | 93.1% | 8.9 | 0.676 |
+| 6.7s | V5（上一版） | -14.6 LUFS | -16.0 LUFS | （未归一） | 92.5% | 9.3 | 0.678 |
+| 51s | **V6（默认）** | -20.7 LUFS | -18.3 LUFS | -16.0 LUFS / -1.5 dBTP | 97.1% | 7.7 | 0.894 |
+| 51s | V5（上一版） | -13.9 LUFS | -7.4 LUFS（+9.5 dBTP） | （未归一） | 96.7% | 8.1 | 0.894 |
+
+交叉验证：同一 prompt 用 ffmpeg `loudnorm` 测 -21.0 LUFS，我们的 BS.1770 实现测 -20.7 LUFS
+（0.3 dB 差，属实现/门限差异）；真峰值一致（-6.6 dBTP）。
+
+说明/取舍：
+
+1. prompt 的目标响度取 **-20.7 LUFS** 是为了匹配官方 example（模型训练分布），不是
+   LoudnessProcess 的语料库默认 -24；两者都可通过 `--target-lufs` 改。
+2. 交付成片取 **-16 LUFS**（音乐流媒体常见电平）+ -1.5 dBTP；若要与 LoudnessProcess
+   的语料库口径一致，用 `--target-lufs -24`。
+3. 仍然不做压缩/EQ，只有一个常数增益 + 真峰值限制；动态来自音源采样本身。
+
+---
+
 ## 5. 可复现命令
 
 ---

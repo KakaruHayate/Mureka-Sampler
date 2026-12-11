@@ -319,9 +319,23 @@ clamp 到 25–100ms（`--join-min-ms/--join-max-ms`），线性淡化；交叠�
 prompt 长度由采样自然长度决定。实测 prompt：短句 15 unit / **5.5s**，51s 曲 64 unit /
 **23.6s**（都比 target 短）。
 
-实测（V5，capped 默认）：6.7s 乐句 → 15 个 unit（2 CV 起句 + 13 VC，已合并 3 个延续音）
+实测（V6，capped 默认）：6.7s 乐句 → 15 个 unit（2 CV 起句 + 13 VC，已合并 3 个延续音）
 / **5.5s**；51s 乐句 → 64 个 unit（8 CV + 56 VC，已合并 13 个延续音）/ **23.6s**。
+响度：prompt -20.7 LUFS / -6.6 dBTP；生成结果 -16 LUFS / -1.5 dBTP。
 更长的乐句按 §4.6 分块。
+
+**V6：响度与动态（当前默认）**。之前每个 unit 都被 RMS 归一到 -20 dBFS，动态被压平；
+而且 prompt 整体只有约 -14 LUFS，而官方 example prompt 实测 **-20.7 LUFS**（偏热约 6 dB），
+模型输出也会跟着变热（51 s 曲未归一输出曾到 **+9.5 dBTP**）。V6 改为：
+
+1. **不做任何逐 unit/逐段的电平归一**，保留采样之间的相对动态；
+2. prompt 完成后**一次性**按 ITU-R BS.1770 积分响度归一到 **-20.7 LUFS**，并加
+   **-2 dBTP** 真峰值限制（`tools/loudness.py`）；
+3. 生成结果在交付前用 `tools/normalize_loudness.py` 归一到 **-16 LUFS / -1.5 dBTP**。
+
+测量与限幅的数学参照 [LoudnessProcess](https://github.com/KakaruHayate/LoudnessProcess)
+（MIT）：BS.1770-4 K 加权、gated integrated loudness、4× 过采样真峰值、
+12 ms/200 ms look-ahead limiter；不做压缩、不做 EQ、只有一个常数增益 + 真峰值限制。
 
 ### 4.4b WL 模式：worldline 粗渲染（**试听否决，仅保留工具**）
 
@@ -505,7 +519,8 @@ portamento。**不 fork 时这些信息都在 resampler 参数里**：第 13 个
 | S4a | **目标前 N 秒的拼接粗渲染**（传统引擎思路） | 2–7s | 最贴训练分布（上一轮最优，非规则组）|
 | S4b | 整段目标当 prompt（负对照） | 8.4s | 内容泄漏风险 |
 | S5 | 多音阶音节库（B3/D#4/G#4 混排） | ~14s | 判别性实验：跨音域参考是否有益 |
-| **V5** | **CVVC 规则版 + 延续音合并 + oto.overlap 线性接缝（照 OpenUtau classic）+ capped 移调（默认）** | 5.5 / 23.6s | **主路径**；无元音重叠、无逐字吸气、不拉伸 |
+| **V6** | **V5 + 取消逐 unit RMS + prompt 整体归一到 -20.7 LUFS / 输出 -16 LUFS** | 5.5 / 23.6s | **主路径**；动态保留、电平与官方示例一致 |
+| V5 | CVVC + oto.overlap 线性接缝 + capped 移调，但逐 unit RMS、prompt -14 LUFS | 5.5 / 23.6s | 历史对照（动态被压平、偏热）|
 | V4 | 150ms 元音↔元音等功率交叠 | 7.1 / 30.6s | 历史对照（两个音重叠，已废弃）|
 | V3 | 同 V5 但接缝固定 10ms | 6.0 / 25.8s | 历史对照（接缝偏硬）|
 | WL | 目标谱面 worldline 拉伸粗渲染、与 target 等长 | = target | **试听否决**（拉伸不自然）；工具保留 |
@@ -560,11 +575,13 @@ MFCC 均值/方差余弦（越大越像）。
 
 | 参考 | 长度 | ±50c | 中位音分 | MFCC 余弦 | 墙钟 |
 |---|---|---|---|---|---|
-| **V5 经典接缝 短例曲（默认）** | 5.5s | 92.5% | 9.3 | 0.678 | 2.0s |
+| **V6 响度版 短例曲（默认）** | 5.5s | 93.1% | 8.9 | 0.676 | 2.1s |
+| V5 经典接缝 短例曲（上一版） | 5.5s | 92.5% | 9.3 | 0.678 | 2.0s |
 | V3 capped 短例曲（上一版） | 6.0s | 92.0% | 9.2 | 0.670 | 2.1s |
 | V3 target 短例曲（对照：下移 3–9 半音） | 5.9s | 93.7% | 9.8 | 0.715 | 1.8s |
 | E1 前缀 2.2s（短句对照） | 3.4s | 94.5% | 7.5 | 0.749 | 1.7s |
-| **V5 经典接缝 51s 例曲（默认）** | 23.6s | 96.7% | 8.1 | 0.894 | 14.1s |
+| **V6 响度版 51s 例曲（默认）** | 23.6s | 97.1% | 7.7 | 0.894 | 13.8s |
+| V5 经典接缝 51s 例曲（上一版） | 23.6s | 96.7% | 8.1 | 0.894 | 14.1s |
 | V3 capped 51s 例曲（上一版） | 25.8s | 96.6% | 8.1 | 0.888 | 11.4s |
 | V3 target 51s 例曲（对照） | 25.8s | 96.8% | 8.2 | 0.890 | 11.3s |
 | E5 前缀 5s（长句对照） | 7.2s | 97.2% | 7.7 | 0.887 | 9.1s |
@@ -591,7 +608,8 @@ MFCC 均值/方差余弦（越大越像）。
 
 | 模式 | prompt 来源 | 用途 | 备注 |
 |---|---|---|---|
-| **V5（默认）** | CVVC 构造 + oto.overlap 线性接缝（OpenUtau classic）；延续音合并；capped 移调 | 主路径 | 无元音重叠、无逐字呼吸、不拉伸 |
+| **V6（默认）** | V5 构造 + 取消逐 unit RMS + prompt 整体 -20.7 LUFS；输出 -16 LUFS/-1.5 dBTP | 主路径 | 动态保留、电平与官方示例一致 |
+| V5 | CVVC + oto.overlap 接缝，但逐 unit RMS / prompt -14 LUFS | 历史对照 | 动态被压平、偏热 |
 | V4 | 150ms 元音↔元音等功率交叠 | 已废弃 | 两个音重叠 |
 | V3 | 同 V5 但接缝固定 10ms | 历史对照 | 接缝偏硬 |
 | V3-target | 同 V3，但全部移到目标音高 | 目标音域接近音源时 | 大移调会改变听感 |
@@ -620,7 +638,9 @@ MFCC 均值/方差余弦（越大越像）。
    ```
 2. `tools/build_prompt.py`（旧版/实验用）—— 单韵母、音节库、目标前缀粗渲染、
    `--used-samples` 等模式。
-3. `tools/build_worldline_prompt.py`（WL，**试听否决的等长方案，保留备查**）—— 同上选采样，再用
+3. `tools/loudness.py` + `tools/normalize_loudness.py` —— BS.1770 积分响度测量、
+   真峰值/限制器、批量响度归一（prompt 用 -20.7 LUFS，交付成片用 -16 LUFS）。
+4. `tools/build_worldline_prompt.py`（WL，**试听否决的等长方案，保留备查**）—— 同上选采样，再用
    `tools/worldline.py`（OpenUtau `worldline.dll` 的 ctypes 封装）做 WORLD 拉伸/移调，
    按目标时间轴拼成与 target 严格等长的参考 + meta（帧对帧对齐）。
 
@@ -694,7 +714,7 @@ MFCC 均值/方差余弦（越大越像）。
 | 设计（本文） | `docs/phase2/DESIGN.md` |
 | 调研 | `docs/phase2/research-{openutau,hifisampler,landscape}.md`、`voicebank-inventory.md`、`svs-meta-format.md` |
 | 实验报告 | `docs/phase2/EXPERIMENTS.md` |
-| 工具 | `tools/build_cvvc_prompt.py`（**主路径**：CVVC 规则版 prompt + audit 溯源）、`tools/build_worldline_prompt.py` + `tools/worldline.py`（**WL**：worldline 粗渲染、与 target 等长的参考）、`tools/build_prompt.py`（旧版/实验：单韵母/音节库/前缀粗渲染/`--used-samples`）、`tools/score_to_meta.py` + `tools/test_score_to_meta.py`（score→meta）、`tools/vb_inventory.py`（音源清单） |
+| 工具 | `tools/build_cvvc_prompt.py`（**主路径**：CVVC 规则版 prompt + audit 溯源 + BS.1770 整体响度归一）、`tools/loudness.py` + `tools/normalize_loudness.py`（响度测量/限制/成片归一）、`tools/build_worldline_prompt.py` + `tools/worldline.py`（**WL**：worldline 粗渲染、与 target 等长的参考）、`tools/build_prompt.py`（旧版/实验：单韵母/音节库/前缀粗渲染/`--used-samples`）、`tools/score_to_meta.py` + `tools/test_score_to_meta.py`（score→meta）、`tools/vb_inventory.py`（音源清单） |
 | 听感包 | `out/phase2/listen/`（18 段，16-bit 归一化；**不进 git**）|
 | 对比 demo 页 | `out/phase2/demo/index.html`（仿 mureka-synth demo：参考音频 + prompt 溯源 + MIDI 钢琴卷帘/F0 + 结果对比；**不进 git**）|
 | 复现脚本 | `_research/phase2-exp/`（实验、评测、确定性检查、demo 生成；不进 git） |
@@ -714,3 +734,4 @@ MFCC 均值/方差余弦（越大越像）。
 - 音源：东方栀子 Era CVVCHN -酡颜-（用户提供，本地 `data/voicebanks/`，不进 git；
   使用规约见 `voicebank-inventory.md` §8）
 - 第一阶段实现与契约：[`docs/API.md`](../API.md)、[`docs/NOTES.md`](../NOTES.md)
+- LoudnessProcess（响度/限幅数学参照，MIT）：<https://github.com/KakaruHayate/LoudnessProcess>

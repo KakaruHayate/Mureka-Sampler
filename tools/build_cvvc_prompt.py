@@ -42,6 +42,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import build_prompt as bp  # noqa: E402
+import loudness  # noqa: E402
 
 SRC_SR = 44100
 SR_OUT = 24000
@@ -369,12 +370,9 @@ def build(args):
             cap = int(args.unit_max_ms * sr / 1000.0)
             if len(tile) > cap:
                 tile = tile[:cap].copy()
-            # level
-            rms, _ = bp.rms_frames(tile, sr, 10)
-            voiced = rms[rms > rms.max() * 0.1] if len(rms) else rms
-            cur = float(np.sqrt((voiced.astype(np.float64) ** 2).mean())) if len(voiced) else 0.0
-            if cur > 1e-6:
-                tile *= (10.0 ** (-20.0 / 20.0)) / cur
+            # NO per-unit level normalization: flattening every syllable to the
+            # same RMS is exactly what destroyed the dynamics.  Keep the samples'
+            # relative levels and normalise the finished prompt once (below).
             # pitch
             take_pitch = suffixes[it["suffix"]]
             semi = it["pitch"] - take_pitch
@@ -429,9 +427,18 @@ def build(args):
     tail = int(args.tail_silence_ms * SR_OUT / 1000.0)
     if tail:
         audio = np.concatenate([audio, np.zeros(tail, dtype=np.float32)])
-    peak = float(np.abs(audio).max())
-    if args.normalize and peak > 1e-6:
-        audio *= 10.0 ** (-1.5 / 20.0) / peak
+    # one global normalisation at the very end (ITU-R BS.1770 integrated loudness,
+    # default -20.7 LKFS = what the official SoulX example prompt measures, plus a
+    # true-peak limiter).  No per-unit gain: dynamics stay as recorded.
+    loud_info = None
+    if args.normalize_mode == "lufs":
+        audio, loud_info = loudness.normalize(audio, SR_OUT, target_lufs=args.target_lufs,
+                                              tp_max=args.tp_max,
+                                              no_limiter=args.no_limiter)
+    elif args.normalize_mode == "peak":
+        peak = float(np.abs(audio).max())
+        if peak > 1e-6:
+            audio *= 10.0 ** (-1.5 / 20.0) / peak
 
     os.makedirs(os.path.dirname(os.path.abspath(args.out_wav)), exist_ok=True)
     bp.write_wav(args.out_wav, SR_OUT, audio)
@@ -529,7 +536,15 @@ def main(argv=None):
     ap.add_argument("--no-first-inhale-keep", action="store_true",
                     help="(reserved) do not keep the phrase-initial consonant region")
     ap.add_argument("--omit-f0", action="store_true")
-    ap.add_argument("--normalize", action="store_true", default=True)
+    ap.add_argument("--normalize-mode", choices=["lufs", "peak", "none"], default="lufs",
+                    help="one global normalisation at the end; 'lufs' (default) uses "
+                         "ITU-R BS.1770 integrated loudness")
+    ap.add_argument("--target-lufs", type=float, default=-20.7,
+                    help="target integrated loudness; -20.7 is what the official "
+                         "SoulX example prompt measures")
+    ap.add_argument("--tp-max", type=float, default=-2.0,
+                    help="true-peak ceiling in dBTP for the limiter")
+    ap.add_argument("--no-limiter", action="store_true")
     args = ap.parse_args(argv)
     return build(args)
 
