@@ -209,6 +209,10 @@ def vc_full(entry, cache):
 def assemble_units(units, joins, sr):
     """Concatenate units, crossfading each joint by `joins[i]` samples.
 
+    The ramp is *linear*, matching OpenUtau's wavtool envelope (the envelope Y
+    points are linearly interpolated); equal-power was our own invention and made
+    the overlap more audible as two voices.
+
     Returns (audio, xfade_per_unit) where xfade_per_unit[i] is the overlap consumed
     at the head of unit i (0 for the first unit), so the per-note durations can be
     reconstructed as (len_i - xfade_i) / sr.
@@ -221,7 +225,7 @@ def assemble_units(units, joins, sr):
     for u, j in zip(units[1:], joins):
         j = int(max(1, min(j, off // 3, len(u) // 3)))
         ramp = np.linspace(0.0, 1.0, j, dtype=np.float32)
-        out[off - j:off] = out[off - j:off] * (1.0 - ramp) ** 0.5 + u[:j] * ramp
+        out[off - j:off] = out[off - j:off] * (1.0 - ramp) + u[:j] * ramp
         out[off:off + len(u) - j] = u[j:]
         off += len(u) - j
         xf.append(j)
@@ -389,11 +393,16 @@ def build(args):
                 out_pitch = float(it["pitch"])
             y = bp.pitch_shift_24k(tile, sr, semi, use_formant=True, tmpdir=tmpdir)
             units.append(y)
-            # overlap at this unit's head: use the VC previous-vowel prefix as the
-            # crossfade material (vowel->vowel), capped by --join-max-ms.
-            if prefix_n > 0 and args.vc_prefix:
-                join = min(int(round(prefix_n * SR_OUT / float(sr))),
-                           int(args.join_max_ms * SR_OUT / 1000.0))
+            # Joint width follows OpenUtau's classic renderer: the next phoneme's
+            # fade-in equals its oto *overlap* and the previous note's fade-out is
+            # the same number of ms (UPhoneme.GetFadeIn / Prev.tailOverlap).  With
+            # the VC prefix cut away, the two sides are "previous vowel tail" and
+            # "next consonant onset", so a 30-100 ms linear crossfade does not
+            # double any vowel.  --no-oto-overlap falls back to a fixed width.
+            if args.join_from_oto:
+                ov = float(cv_entry.overlap)
+                ov = min(max(ov, args.join_min_ms), args.join_max_ms)
+                join = int(round(ov * SR_OUT / 1000.0))
             else:
                 join = int(args.join_xfade_ms * SR_OUT / 1000.0)
             joins.append(join)
@@ -504,13 +513,19 @@ def main(argv=None):
     ap.add_argument("--xfade-ms", type=float, default=8.0,
                     help="VC -> CV joint crossfade inside one unit")
     ap.add_argument("--join-xfade-ms", type=float, default=20.0,
-                    help="crossfade at a joint when the unit has no VC prefix")
-    ap.add_argument("--join-max-ms", type=float, default=150.0,
-                    help="max joint crossfade using the VC previous-vowel prefix")
-    ap.add_argument("--vc-prefix", action="store_true", default=True,
-                    help="keep the VC previous-vowel prefix and use it as joint overlap")
+                    help="fixed joint crossfade when --no-oto-overlap")
+    ap.add_argument("--join-min-ms", type=float, default=25.0,
+                    help="lower clamp for the oto-overlap joint width")
+    ap.add_argument("--join-max-ms", type=float, default=100.0,
+                    help="upper clamp for the oto-overlap joint width")
+    ap.add_argument("--join-from-oto", action="store_true", default=True,
+                    help="joint crossfade = next phoneme's oto.overlap (OpenUtau classic)")
+    ap.add_argument("--no-oto-overlap", dest="join_from_oto", action="store_false",
+                    help="fixed --join-xfade-ms instead of oto.overlap")
+    ap.add_argument("--vc-prefix", action="store_true", default=False,
+                    help="keep the VC previous-vowel prefix (old V4; causes audible doubling)")
     ap.add_argument("--no-vc-prefix", dest="vc_prefix", action="store_false",
-                    help="old behaviour: cut the prefix away, short 10-20 ms joints")
+                    help="cut the VC prefix away (default)")
     ap.add_argument("--no-first-inhale-keep", action="store_true",
                     help="(reserved) do not keep the phrase-initial consonant region")
     ap.add_argument("--omit-f0", action="store_true")
