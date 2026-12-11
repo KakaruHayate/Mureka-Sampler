@@ -1,11 +1,16 @@
 # 第二阶段设计：把 Mureka-Sampler 做成一个 UTAU 采样器
 
-- 状态：调研 + 原型验证完成，设计定稿待评审
+- 状态：调研 + 原型 + 参考音频定稿。**V6 已冻结为参考音频最终方案**；下一步 P0 接入
 - 日期：2026-12-11
 - 范围：只讨论"采样器层"（前端数据映射 + 参考音频 + 后端调用 + OpenUtau 接入），
   不改动第一阶段已冻结的 `src/svs` 推理实现
 - 关键词：零样本 SVS、UTAU/OpenUtau、CVVC 音源、参考音频（prompt）、F0 条件、
   整句渲染、后端可替换
+
+> **参考音频决策（2026-12-11，已冻结）**：V6 = CVVC 规则版（延续音 `note_type=3` 合并、
+> 句首 `- X` + 其余 VC/VV 衔接、`oto.overlap` 线性接缝、capped 移调）+ 单次整体 BS.1770
+> 响度归一（prompt **-20.7 LUFS** = 官方示例实测值；成片 **-16 LUFS / -1.5 dBTP**）。
+> V5 及以前只保留为历史对照；WL（worldline 拉伸等长）已试听否决。后续 P0/P1 都直接复用 V6。
 
 > 本目录其它文档：
 > - [`research-openutau.md`](research-openutau.md)：OpenUtau 渲染管线与接入点（源码级证据）
