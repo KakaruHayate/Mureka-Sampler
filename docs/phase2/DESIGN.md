@@ -248,23 +248,48 @@ mureka-synth 替换时需要新增（而不是修改）的能力位：`sample_ra
 |---|---|
 | `mureka-sampler.exe` | **双角色**：被当 resampler 调用时做乐句累积+整句合成+切片；被当 wavtool 调用时做包络/交叠（照 melos 的自识别方案） |
 | `mureka-serve` 管理 | 常驻 `svs_serve` 的拉起/健康检查/空闲退出（`--managed` 式，避免用户手动起服务） |
-| 歌手包 | 音源原样（oto.ini + wav）；另加 `mureka.yaml`（模型路径、phoneset、步数/cfg、默认声调、是否 U1/U2） |
-| 缓存目录 | `Cache/mureka/`：整句 wav、逐音素切片、prompt、meta、日志 |
+| 歌手包 | 音源原样（oto.ini + wav）；另加 `mureka.yaml`（模型路径、phoneset、步数/cfg、默认声调、prompt 模式 V1/回退） |
+| 缓存目录 | `Cache/mureka/`：整句 wav、逐音素切片、prompt、meta、audit、日志 |
 
-### 4.4 prompt 构造（规则版，U1/U2）
+### 4.4 prompt 构造（规则版）：按 CVVC 音素器的规则取段
 
-1. 从本乐句每个音素调用里取 `(采样 wav, oto offset/preutterance/cutoff/overlap, 时长, pitchbend)`；
-2. **去重**：同一个样本（同一 wav + 同一 alias）只进一次，按**首次出现顺序**排列；
-3. 取段：`[offset, offset+|cutoff|]`（本音源实测语义，见 §5.1），去静音、10ms 淡入、
-   60ms 淡出、逐段响度归一；
-4. 音高：**U1 = 保持录音原调**（B3/D#4/G#4，天然多音域参考）；**U2 = 每个采样移到它
-   首次出现的音符音高**（rubberband，保 formant）；
-5. 拼接：25ms 等功率交叠 + 0.5s 尾静音；总响度归一；
-6. 标注：每个采样一个 note（phoneme = alias→拼音→`zh_` token；duration = 实际音频时长；
-   note_pitch = 实际音高；f0 = 50fps 常数）。**标注与音频自洽**是硬要求。
+关键：**不要用启发式的"每音节取一个 CV 采样"**。这个音源是 PRESAMP/DEC 式中文 CVVC，
+它的连续段就藏在 VC/VV 采样里；按 OpenUtau 的
+`OpenUtau.Plugin.Builtin/ChineseCVVCPhonemizer.cs` + 音源自带 `presamp.ini` 的规则取 alias：
 
-实测长度：6.7s 乐句 → 15 个采样 / 10.6s prompt；51s 乐句 → 40 个采样 / 27.5s prompt。
-更长的乐句需要分块（§4.6）。
+- `presamp.ini` 的 `[VOWEL]` 给出 音节→韵母类（如 `xiang→ang`），`[CONSONANT]` 给出
+  音节→声母类（如 `xiang→xy`）；
+- 乐句第一个音（或休止后的第一个音）：CV 用 `- {syllable}`（只有这里才允许用"句首"采样，
+  它带录音时的吸气）；
+- 其余每个音：
+  - **VC** = `{prevVowel} {consonantClass}`（如 `ang w`、`a xy`），取不到则退
+    `{prevVowel} {currVowel}`（VV，如 `a ang`）；
+  - **CV** = `{syllable}`（cv&vc 里的中间 CV），取不到才退 `- {syllable}`；
+- **不要 R/尾吸采样**（`{vowel} R0` 是换气尾，正是上一版"每个字都有呼气"的来源）。
+
+取段与拼接（`tools/build_cvvc_prompt.py`）：
+
+1. 取段公式同 §5.1：`[offset, offset+|cutoff|]`；
+2. **VC/VV 只取衔接段**：`[offset+preutterance, end]`。本音源的 VC 布局是
+   `[前一个韵母][声母]`，preutterance 正好是分界；这样既用到真实衔接录音，又不会把
+   "前一个韵母"重复唱一遍（否则会听到每个字前面回响一次上一个字）。
+3. **CV 只取韵母体**：从 `offset+preutterance`（韵母起点）起，最多 `cv_body_ms`（默认
+   380ms），60ms 淡出 —— 这一刀同时去掉录音尾部的换气/底噪；
+4. 拼接：`VC + CV` 30–35ms 等功率交叠，再逐段响度归一、整体 0.5s 尾静音；
+5. **不去重**：本乐句用到的每次采样都进 prompt（规则要求"所有用到的采样"；同一采样
+   出现多次就出现多次）；
+6. 音高：每个 unit 用 rubberband 移到对应音符音高（保 formant）；
+7. 标注：每个 unit 一个 note（phoneme = 该 note 的 `zh_` token、duration = 实际音频时长、
+   note_pitch = 实际音高、f0 = 50fps 常数）。**标注与音频自洽**是硬要求；
+8. 输出一份 audit JSON（alias / wav / offset / preutterance），用于溯源"prompt 确实
+   只由音源的哪些采样组成"。
+
+实测：6.7s 乐句 → 18 个 unit（2 CV 起句 + 16 VC）/ **6.1s**；
+51s 乐句 → 77 个 unit（8 CV + 69 VC）/ **27.2s**。更长的乐句按 §4.6 分块。
+
+> 上一版（U1/U2）的教训写在这里：它每个字都取 `- X`（句首采样，带吸气）、只取 CV、
+> 并且去重，所以（a）每个字都有吸气/呼气声；（b）完全没有连续段；（c）短句时 15 个
+> 采样全落在 B3 区，听起来和音源其他音区"不像"。V1 用上面的规则修掉了这三点。
 
 ### 4.5 target meta 映射（协议输入 → svs/v1）
 
@@ -284,7 +309,7 @@ mureka-synth 替换时需要新增（而不是修改）的能力位：`sample_ra
 - 切片点按"每音素目标时长"累积，但**必须对齐到输出样本**：先算累积样本下标，
   再做 24k→44.1k（整句一次重采样），最后按 `round(ms*44.1)` 处切；避免逐片重采样
   带来的接缝误差；
-- **分块**：一个渲染 pass 可能包含整首歌（51s 例曲的 prompt 已 27.5s）。规则要求
+- **分块**：一个渲染 pass 可能包含整首歌（51s 例曲的 prompt 已 27.2s）。规则要求
   "用到的所有采样"，天然会随乐句变长而变长。策略：把 pass 切成 8–15s 的窗口（按音符
   边界切，带 0.3–0.5s 上下文），每窗口内按规则构造 prompt、独立合成、边界等功率交叠；
   每个窗口独立缓存；
@@ -345,6 +370,9 @@ mureka-synth 替换时需要新增（而不是修改）的能力位：`sample_ra
 - alias 命名：`- X`（带呼吸开头音）/ `X -`（无呼吸开头、长音）/ 裸 `X`（中间音）/
   `X R`（音尾）/ `X R0`（吐气音尾）/ `_X`（扩整音尾）/ `前韵母 声母`（VC）/
   `前韵母 后韵母`（VV）；固定音高后缀 `_B3/_D#4/_G#4`；
+- **CVVC 连续段的 alias 选择规则见 §4.4**（对应 OpenUtau `ChineseCVVCPhonemizer` +
+  `presamp.ini`）；VC 采样的 preutterance 是"前一个韵母 / 声母"的分界，取
+  `[offset+preutterance, end]` 即衔接段；
 - 别名索引：6750 条 / 1462 wav / **405 个 CV 音节**；VC 667=23×29 完整，
   VV 299=23×13 完整；DEC 两音节连接词典 405×395。
 
@@ -428,8 +456,9 @@ portamento。**不 fork 时这些信息都在 resampler 参数里**：第 13 个
 | S4a | **目标前 N 秒的拼接粗渲染**（传统引擎思路） | 2–7s | 最贴训练分布（上一轮最优，非规则组）|
 | S4b | 整段目标当 prompt（负对照） | 8.4s | 内容泄漏风险 |
 | S5 | 多音阶音节库（B3/D#4/G#4 混排） | ~14s | 判别性实验：跨音域参考是否有益 |
-| **U1** | **本乐句用到的所有采样、去重、原音高（规则版）** | 10.6 / 27.5s | **主路径**；天然多音域、可审计 |
-| **U2** | 同 U1，但每个采样移到首次出现音符的音高 | 10.6 / 27.5s | 规则版 + 目标音高对齐 |
+| **V1** | **CVVC 规则版：本乐句每个音都用 VC/VV 衔接采样 + CV 韵母体，不去重，移到目标音高** | 6.1 / 27.2s | **主路径**；连续、无逐字吸气/尾气、可审计 |
+| U1 | 旧版：每音节一个 `- X` 句首 CV，去重、原音高 | 10.6 / 27.5s | 历史对照（每字带吸气、无连续段）|
+| U2 | 旧版：同 U1 但移到首次出现音高 | 10.6 / 27.5s | 历史对照 |
 
 ### 6.3 实验结果（同一 target，melody/score 对照）
 
@@ -463,37 +492,46 @@ MFCC 均值/方差余弦（越大越像）。
 | **U1 规则版·原音高** | 10.6s | melody | 92.9% | 7.9 | 0.673 |
 | **U2 规则版·移调** | 10.6s | melody | 94.3% | 7.9 | 0.615 |
 
-**第二轮（规则版 U 组）在 51s 例曲上：**
+**第二轮（规则版 U 组，已过时）在 51s 例曲上：**
 
 | 参考 | 长度 | ±50c | 中位音分 | MFCC 余弦 | 墙钟 |
 |---|---|---|---|---|---|
-| **U1 所有用到的采样·原音高** | 27.5s | **97.1%** | 7.8 | **0.906** | 11.1s |
-| **U2 所有用到的采样·移调** | 27.5s | 97.0% | 7.5 | **0.918** | 11.3s |
-| E5 自身前 5s（上一轮最优，非规则组） | 7.2s | 97.2% | 7.7 | 0.887 | 9.1s |
+| U1 所有用到的采样·原音高 | 27.5s | 97.1% | 7.8 | 0.906 | 11.1s |
+| U2 所有用到的采样·移调 | 27.5s | 97.0% | 7.5 | 0.918 | 11.3s |
+| E5 自身前 5s（非规则组） | 7.2s | 97.2% | 7.7 | 0.887 | 9.1s |
 
-**结论**：
+**第三轮（V1：按 CVVC 音素器规则取段 + 不去重 + 目标音高）——当前主路径：**
 
-1. **规则版 U1/U2 成立**：在 51s 例曲上音高跟随与上一轮最优持平（97.1/97.0% vs 97.2%），
-   音色相似度更高（0.906/0.918 vs 0.887）——"用到的所有采样"本身就是很好的音色参考，
-   而且天然覆盖多音域（首个音高落在 B3/D#4/G#4 的采样各自保留原调）。
-2. **短例曲上规则版略低**（92.9/94.3% vs 94.5%），因为短句只有 15 个采样、且大多落在
-   B3 区，单音域参考信息量不如"按目标时值粗渲染"。仍属可用范围。
-3. **U1 vs U2**：长句上 U2 音色略高、音高相同；短句上 U1 音色更高但 U2 音高更准。
-   第一版默认 **U1（原音高）**，因为不改音高 = 完全忠实采样，符合规则精神；U2 作为配置项。
-4. **模式比参考更关键**：melody 92–97% vs score 68–88%。
-5. 参考音频要做**响度归一**和**去静音**；长乐句要分块（§4.6）。
+| 参考 | 长度 | ±50c | 中位音分 | MFCC 余弦 | 墙钟 |
+|---|---|---|---|---|---|
+| **V1 短例曲** | 6.1s | **94.4%** | 10.3 | **0.713** | 2.0s |
+| V1 短例曲（对照 E1 前缀 2.2s） | 3.4s | 94.5% | 7.5 | 0.749 | 1.7s |
+| **V1 51s 例曲** | 27.2s | **97.2%** | 7.8 | **0.898** | 11.0s |
+| V1 51s 例曲（对照 E5 前缀 5s） | 7.2s | 97.2% | 7.7 | 0.887 | 9.1s |
+
+**结论（以 V1 为准）**：
+
+1. **V1 是当前最好的规则版**：51s 例曲音高 97.2%、MFCC 0.898，与"目标前缀粗渲染"
+   持平；短例曲 94.4% / MFCC 0.713，比上一版 U2 的 0.615 明显更贴音源。
+2. **连续段和呼吸问题由构造解决**：只有句首用 `- X`（允许一次吸气）；中间每个音用
+   VC/VV 的真实衔接段（`[offset+preutterance, end]`，不回放前一个韵母）；CV 只取
+   韵母体并淡出（去掉尾部换气）；不使用 `R/R0` 尾吸采样。
+3. **不去重**：用到的每次采样都进 prompt（规则要求）；因为 VC 只取衔接段，prompt 反而
+   比去重版更短（短句 6.1s vs 10.6s；长句 27.2s vs 27.5s）。
+4. **模式比参考更关键**：melody 94–97% vs score 68–88%。
+5. 参考音频仍要**响度归一**、**整体 0.5s 尾静音**；更长乐句按 §4.6 分窗。
 6. 单韵母/整段目标都明显更差：前者音色信息不足，后者内容泄漏 + 注意力开销。
 
-**对比 demo 页**（仿 mureka-synth demo：参考音频 + MIDI 可视化 + 结果）：
+**对比 demo 页**（仿 mureka-synth demo：参考音频 + MIDI 可视化 + 结果 + prompt 溯源）：
 `out/phase2/demo/index.html`（本地生成，不进 git）。
 
 ### 6.4 采样器里的 prompt 策略
 
 | 模式 | prompt 来源 | 用途 | 备注 |
 |---|---|---|---|
-| **U1（默认）** | 本乐句用到的所有采样，去重、首次出现顺序、**原音高** | 主路径 | 完全忠实采样，天然多音域 |
-| U2（配置） | 同 U1，但每个采样移到首次出现音符的音高 | 目标音域比较极端时 | 多一次 rubberband 变调 |
-| E5（对照/回退） | 目标前 5s 的拼接粗渲染 | 规则放宽或做 A/B 时 | 上一轮最优，非规则组 |
+| **V1（默认）** | 本乐句每个音的 CVVC 构造：句首 `- X`，其余 `VC + CV 韵母体`；**不去重**；移到目标音高 | 主路径 | 连续、无逐字呼吸、可审计（audit JSON） |
+| U1/U2（历史） | 每音节一个 CV 采样，去重 | 只作对照 | 每字带吸气、无连续段 |
+| E5（对照/回退） | 目标前 5s 的拼接粗渲染 | 规则放宽或 A/B | 上一轮最优，非规则组 |
 
 因为 prompt 随乐句的采样集合变化，**缓存键里天然包含 prompt 内容**（§4.7），
 不需要"每歌手固定 prompt"；编辑一致性靠 `deterministic` + 键级缓存保证。
@@ -501,16 +539,24 @@ MFCC 均值/方差余弦（越大越像）。
 
 ### 6.5 参考音频管线的交付物
 
-`tools/build_prompt.py`（本阶段新增）：
+两个工具：
 
-```
-音源 oto.ini ──按音节/音高取最近 take──> 去静音/加淡入淡出/响度归一
-  ──rubberband 变调（保 formant）+ 重采样 24k──> 等功率交叠拼接
-  ──> prompt_24k.wav + prompt_meta.json（duration/phoneme/note_pitch/note_type/f0）
-```
+1. `tools/build_cvvc_prompt.py`（**主路径**）—— 按 OpenUtau ChineseCVVCPhonemizer +
+   `presamp.ini` 的规则选 alias，VC/VV 只取衔接段、CV 只取韵母体，不去重：
+   ```
+   presamp.ini ──音节→韵母类/声母类──┐
+   oto.ini (5 个子库: - cv / cv&vc / v v / vc_ex) ─┤
+        │ 每个音: [句首? - X : VC(prevVowel+cons) + CV 韵母体]
+        ▼
+   去静音/淡入淡出/响度归一 → rubberband 移调(保 formant) → 24k → 等功率交叠
+        ▼
+   prompt_24k.wav + prompt_meta.json + audit.json（alias/wav/offset 溯源）
+   ```
+2. `tools/build_prompt.py`（旧版/实验用）—— 单韵母、音节库、目标前缀粗渲染、
+   `--used-samples` 等模式。
 
-已验证：生成 1.2s–14s 的 prompt，meta 帧数与 wav 严格自洽（`svs_cli` 的长度检查）。
-复现命令见 [`EXPERIMENTS.md`](EXPERIMENTS.md)。
+已验证：prompt 的 meta 帧数与 wav 严格自洽（`svs_cli` 的长度检查）；V1 短例曲
+6.1s / 长例曲 27.2s。复现命令见 [`EXPERIMENTS.md`](EXPERIMENTS.md)。
 
 ---
 
@@ -545,7 +591,8 @@ MFCC 均值/方差余弦（越大越像）。
 | 6 | 声调默认值（5/1）未定 | 中文听感 | A/B 实验后定默认 |
 | 7 | 7 个音节无 SoulX token | OOV | 最近音节兜底 + 日志警告 |
 | 8 | `note_type=3` 语义未知 | 长音/连音渲染 | 第一版只用 1/2，官方 meta 对照回归 |
-| 9 | VC/VV 采样在 prompt 里的标注 | prompt 与 target 语义对齐 | 第一版把 CV/VC 合并成一个 note 区间；后续按 alias 精确标注 |
+| 9 | VC/VV 采样在 prompt/target 里的标注 | prompt 与 target 语义对齐 | 已按 ChineseCVVCPhonemizer 规则实现（§4.4）；VC 只取衔接段、归到它所服务的 note |
+| 9b | 长音/连音的 `note_type=3` | 长音渲染 | 待与官方 meta 对拍后再用；第一版只用 1/2 |
 | 10 | 音源许可 | 不能再分发/商用 | 音源与合成音频都不进 git；标注来源与规约 |
 | 11 | mureka-synth 未开源 | 契约可能不匹配 | 只依赖 `svs/v1` 外部行为 + `PromptSpec` 能力协商 |
 | 12 | Vulkan 非确定性 kernel | 编辑一致性 | deterministic 模式（2.4–3.0× 慢）|
@@ -577,16 +624,18 @@ MFCC 均值/方差余弦（越大越像）。
 | 设计（本文） | `docs/phase2/DESIGN.md` |
 | 调研 | `docs/phase2/research-{openutau,hifisampler,landscape}.md`、`voicebank-inventory.md`、`svs-meta-format.md` |
 | 实验报告 | `docs/phase2/EXPERIMENTS.md` |
-| 工具 | `tools/build_prompt.py`（参考音频构造，含规则版 `--used-samples`）、`tools/score_to_meta.py` + `tools/test_score_to_meta.py`（score→meta）、`tools/vb_inventory.py`（音源清单） |
+| 工具 | `tools/build_cvvc_prompt.py`（**主路径**：CVVC 规则版 prompt + audit 溯源）、`tools/build_prompt.py`（旧版/实验：单韵母/音节库/前缀粗渲染/`--used-samples`）、`tools/score_to_meta.py` + `tools/test_score_to_meta.py`（score→meta）、`tools/vb_inventory.py`（音源清单） |
 | 听感包 | `out/phase2/listen/`（18 段，16-bit 归一化；**不进 git**）|
-| 对比 demo 页 | `out/phase2/demo/index.html`（仿 mureka-synth demo：参考音频 + MIDI 钢琴卷帘/F0 + 结果对比；**不进 git**）|
+| 对比 demo 页 | `out/phase2/demo/index.html`（仿 mureka-synth demo：参考音频 + prompt 溯源 + MIDI 钢琴卷帘/F0 + 结果对比；**不进 git**）|
 | 复现脚本 | `_research/phase2-exp/`（实验、评测、确定性检查、demo 生成；不进 git） |
 
 ---
 
 ## 11. 参考资料
 
-- OpenUtau：<https://github.com/stakira/OpenUtau>（研究副本 commit `ca5096d`）
+- OpenUtau：<https://github.com/stakira/OpenUtau>（研究副本 commit `ca5096d`）；
+  CVVC 规则参考 `OpenUtau.Plugin.Builtin/ChineseCVVCPhonemizer.cs`（`presamp.ini` 的
+  `[VOWEL]`/`[CONSONANT]` 解析与 alias 选择）
 - hifisampler（melos 分支）：<https://github.com/openhachimi/hifisampler/tree/melos>
 - SoulX-Singer：<https://github.com/Soul-AILab/SoulX-Singer>，arXiv 2602.07803
 - mureka-synth 公开页：<https://mureka-synth.github.io/>

@@ -399,10 +399,12 @@ def build(args):
                 continue
             if args.used_samples:
                 # Rule: the prompt is *the samples this phrase actually uses*.
-                # One entry per distinct sample (= syllable), in order of first use.
-                if syl in seen:
-                    continue
-                seen.add(syl)
+                # Default keeps every occurrence (no dedupe); --used-dedupe keeps
+                # one entry per distinct sample instead.
+                if args.used_dedupe:
+                    if syl in seen:
+                        continue
+                    seen.add(syl)
                 natural = args.used_pitch == "natural"
                 items.append(dict(syllable=syl,
                                   pitch=(None if natural else pitch),
@@ -593,10 +595,12 @@ def main(argv=None):
                     help="time-stretch each unit to its score note duration")
     ap.add_argument("--take-rule", choices=["nearest", "map"], default="nearest")
     ap.add_argument("--used-samples", action="store_true",
-                    help="prompt = the distinct samples this phrase uses, in first-use order "
+                    help="prompt = the samples this phrase uses, in phrase order "
                          "(the 'F1-like' rule: only the used samples may feed the model)")
-    ap.add_argument("--used-pitch", choices=["natural", "target"], default="natural",
+    ap.add_argument("--used-pitch", choices=["natural", "target"], default="target",
                     help="for --used-samples: keep recorded pitch, or shift to the note pitch")
+    ap.add_argument("--used-dedupe", action="store_true",
+                    help="dedupe repeated samples (default: keep every occurrence)")
     ap.add_argument("--used-limit", type=int, default=0,
                     help="cap the number of used samples (0 = all; results stay rule-abiding "
                          "only for 0)")

@@ -18,8 +18,9 @@ SVS 推理，并对外提供稳定的 C ABI 与 HTTP 接口。范围刻意收窄
 > 参考音频策略与实验结果见 [docs/phase2/DESIGN.md](docs/phase2/DESIGN.md)。
 > 一句话：零样本 SVS 一次生成整句，输入是「参考音频 + 音素/时长/F0(pitch 曲线)」，
 > 不是传统逐音符拉伸拼接；参考音频必须由**本乐句用到的所有音源采样**组成（规则限制），
-> 因此接入走 UTAU 外部 resampler 协议而不 fork OpenUtau。当前后端是 SoulX-Singer
-> （即 **"Mureka"-Sampler 0.7B Preview**），终局后端是可替换的 mureka-synth。
+> 并按 UTAU CVVC 音素器的规则用 VC/VV 衔接采样拼成连续段，因此接入走 UTAU 外部
+> resampler 协议而不 fork OpenUtau。当前后端是 SoulX-Singer（即 **"Mureka"-Sampler
+> 0.7B Preview**），终局后端是可替换的 mureka-synth。
 
 ## 快速开始
 

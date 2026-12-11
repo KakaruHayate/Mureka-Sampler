@@ -1,0 +1,446 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
+# Copyright (c) 2026 Kakaru
+# This Source Code Form is subject to the terms of the Mozilla Public License,
+# v. 2.0. If a copy of the MPL was not distributed with this file, You can
+# obtain one at https://mozilla.org/MPL/2.0/.
+"""Build a SoulX-Singer prompt the way UTAU/OpenUtau actually renders a CVVC phrase.
+
+The old `build_prompt.py` glued one `- syll` (phrase-initial CV) sample per note:
+every syllable kept its phrase-initial inhale and its breathy tail, and the
+VC/VV transition samples -- the entire point of a CVVC bank -- were never used.
+This tool follows `OpenUtau.Plugin.Builtin/ChineseCVVCPhonemizer.cs` and the
+bank's own `presamp.ini`:
+
+    note i (not phrase-initial):
+        [VC]   "{prevVowel} {consonantClass}"      e.g. "a xy"   (cv&vc / vc_ex)
+               fallback "{prevVowel} {currVowel}"  e.g. "a ang"  (v v)
+        [CV]   "{syllable}"                        e.g. "xiang"  (cv&vc)
+               fallback "- {syllable}"             e.g. "- xiang" (only for phrase start)
+
+    unit = crossfade(VC_tail -> CV_vowel_body)
+
+so the prompt is a connected, breath-free phrase built *only* from the samples
+the phrase uses (the "F1-like" rule).  Optional trailing silence and a JSON
+audit of every alias/wav/offset used.
+
+Usage:
+    python tools/build_cvvc_prompt.py --score build/ref/target_meta.json \
+        --out-wav out/p.wav --out-meta out/p.json [--pitch-mode target|natural] \
+        [--max-sec N] [--audit-json out/p.audit.json]
+"""
+import argparse
+import json
+import math
+import os
+import shutil
+import sys
+import tempfile
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import build_prompt as bp  # noqa: E402
+
+SRC_SR = 44100
+SR_OUT = 24000
+HOP = 480
+FPS = SR_OUT // HOP
+
+
+# --------------------------------------------------------------------------- #
+# voicebank: all sub-banks + presamp.ini
+# --------------------------------------------------------------------------- #
+def load_bank(bank):
+    """Return (alias -> OtoEntry, presamp vowels, presamp consonants).
+
+    Sub-bank priority: - cv (phrase-initial CV) < cv&vc (CV + VC) < vc_ex
+    (extra VC) < v v (VV).  Later banks do not overwrite earlier ones.
+    """
+    prio = ["- cv", "cv&vc", "v v", "vc_ex", "v R"]
+    entries = {}
+    for name in prio:
+        p = os.path.join(bank, name, "oto.ini")
+        if not os.path.isfile(p) or os.path.getsize(p) == 0:
+            continue
+        for e in bp.parse_oto_file(p):
+            entries.setdefault(e.alias, e)
+    vowels, consonants = {}, {}
+    ini = os.path.join(bank, "presamp.ini")
+    if os.path.isfile(ini):
+        raw = open(ini, "rb").read()
+        text = None
+        for enc in ("utf-8-sig", "utf-8", "gbk", "shift-jis"):
+            try:
+                text = raw.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        section = None
+        for line in (text or "").splitlines():
+            line = line.strip()
+            if not line or line.startswith(";"):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                section = line.upper()
+                continue
+            parts = line.split("=")
+            if section == "[VOWEL]" and len(parts) >= 3:
+                vowel = parts[0]
+                for s in parts[2].split(","):
+                    if s.strip():
+                        vowels[s.strip()] = vowel
+            elif section == "[CONSONANT]" and len(parts) >= 3:
+                cons = parts[0]
+                for s in parts[1].split(","):
+                    if s.strip():
+                        consonants[s.strip()] = cons
+        # [VOWEL] lines also define the vowels themselves (a=a=...)
+        for line in (text or "").splitlines():
+            if "=" in line:
+                p = line.split("=")
+                if len(p) == 3 and p[0] == p[1]:
+                    vowels.setdefault(p[0].strip(), p[0].strip())
+    return entries, vowels, consonants
+
+
+def suffix_for_pitch(pitch, suffixes):
+    return min(suffixes, key=lambda k: abs(suffixes[k] - pitch))
+
+
+def get(entries, alias, suffix):
+    return entries.get("%s_%s" % (alias, suffix))
+
+
+# --------------------------------------------------------------------------- #
+# region extraction
+# --------------------------------------------------------------------------- #
+def read_cached(cache, entry):
+    key = os.path.join(entry.set_dir, entry.wav)
+    if key not in cache:
+        cache[key] = bp.read_wav(key)
+    return cache[key]
+
+
+def region_44k(entry, cache):
+    """Raw sample region [offset, offset+|cutoff|] at 44.1 kHz, plus timing."""
+    sr, x = read_cached(cache, entry)
+    dur_ms = len(x) * 1000.0 / sr
+    t0, t1 = bp.region_bounds(entry, dur_ms)
+    i0 = max(0, min(int(round(t0 * sr / 1000.0)), len(x) - 1))
+    i1 = max(i0 + 1, min(int(round(t1 * sr / 1000.0)), len(x)))
+    return x[i0:i1].astype(np.float32), sr, entry.offset, entry.preutterance
+
+
+def energy_onset(seg, sr, thresh_db=-30.0, lead_ms=12.0):
+    """First sample index whose 10ms RMS exceeds -thresh_db rel. to the peak."""
+    rms, w = bp.rms_frames(seg, sr, 10)
+    if len(rms) == 0:
+        return 0
+    thr = float(rms.max()) * (10.0 ** (thresh_db / 20.0))
+    above = np.nonzero(rms >= thr)[0]
+    if len(above) == 0:
+        return 0
+    return max(0, int(above[0]) * w - int(lead_ms * sr / 1000.0))
+
+
+def cv_body(entry, cache, body_ms=380.0, first=False, fade_in_ms=6.0, fade_out_ms=50.0,
+            thresh_db=-30.0):
+    """CV sample shaped as a vowel body.
+
+    first=True keeps the consonant and trims the phrase-initial silence/inhale;
+    otherwise we start at the vowel onset (the consonant came from the VC sample)
+    and cut `body_ms` after it, which also removes the recorded breath tail.
+    """
+    seg, sr, offset_ms, pre_ms = region_44k(entry, cache)
+    if first:
+        start = energy_onset(seg, sr, thresh_db)
+        onset = int(round(pre_ms * sr / 1000.0))
+        onset = max(onset, start)
+        end = min(len(seg), onset + int(body_ms * sr / 1000.0))
+    else:
+        onset = int(round(pre_ms * sr / 1000.0))
+        start = onset
+        end = min(len(seg), start + int(body_ms * sr / 1000.0))
+    if end <= start + int(0.02 * sr):
+        start = max(0, min(start, len(seg) - int(0.05 * sr)))
+        end = min(len(seg), start + int(0.12 * sr))
+    y = seg[start:end].astype(np.float32).copy()
+    fi = min(len(y), int(fade_in_ms * sr / 1000.0))
+    fo = min(len(y), int(fade_out_ms * sr / 1000.0))
+    if fi:
+        y[:fi] *= np.linspace(0.0, 1.0, fi, dtype=np.float32)
+    if fo:
+        y[-fo:] *= np.linspace(1.0, 0.0, fo, dtype=np.float32)
+    return y, sr
+
+
+def vc_part(entry, cache, max_ms=280.0, fade_out_ms=25.0, thresh_db=-30.0):
+    """VC / VV transition sample, *without* the previous-vowel prefix.
+
+    In this bank the VC alias layout is [prev vowel][consonant] and its
+    preutterance marks the boundary: region = offset + preutterance is where the
+    consonant (or, for VV, the next vowel onset) begins.  Taking from there
+    avoids repeating the previous vowel (the previous unit already sings it),
+    while still using the bank's real transition recording.
+    """
+    seg, sr, offset_ms, pre_ms = region_44k(entry, cache)
+    start = int(round(pre_ms * sr / 1000.0))
+    start = max(0, min(start, len(seg) - 1))
+    if len(seg) - start < int(0.02 * sr):
+        start = energy_onset(seg, sr, thresh_db)
+    end = min(len(seg), start + int(max_ms * sr / 1000.0))
+    y = seg[start:end].astype(np.float32).copy()
+    fi = min(len(y), int(3.0 * sr / 1000.0))
+    fo = min(len(y), int(fade_out_ms * sr / 1000.0))
+    if fi:
+        y[:fi] *= np.linspace(0.0, 1.0, fi, dtype=np.float32)
+    if fo:
+        y[-fo:] *= np.linspace(1.0, 0.0, fo, dtype=np.float32)
+    return y, sr
+
+
+def xfade_concat_two(a, b, xfade):
+    """Equal-power crossfade of a's tail into b's head (also used for the joint)."""
+    xfade = max(1, min(xfade, len(a) // 2, len(b) // 2))
+    total = len(a) + len(b) - xfade
+    out = np.zeros(total, dtype=np.float32)
+    out[:len(a)] = a
+    ramp = np.linspace(0.0, 1.0, xfade, dtype=np.float32)
+    head = out[len(a) - xfade:len(a)]
+    out[len(a) - xfade:len(a)] = head * (1.0 - ramp) ** 0.5 + b[:xfade] * ramp
+    out[len(a):] = b[xfade:]
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# phrase -> units
+# --------------------------------------------------------------------------- #
+def token_syllable(token):
+    return bp.token_to_syllable(token)
+
+
+def plan_units(seg, entries, vowels, consonants, suffixes, pitch_mode="target",
+               max_sec=0.0, body_ms=380.0):
+    """Return per-note plan: dict(alias_cv, alias_vc, suffix, pitch, token, dur)."""
+    toks = seg["phoneme"].split()
+    durs = [float(x) for x in seg["duration"].split()]
+    pitches = [int(x) for x in seg["note_pitch"].split()]
+    plan = []
+    acc = 0.0
+    prev_vowel = None          # "-" means phrase start
+    after_rest = True
+    for tok, dur, pitch in zip(toks, durs, pitches):
+        acc += dur
+        if max_sec and acc > max_sec:
+            break
+        if tok == "<SP>":
+            after_rest = True
+            prev_vowel = None
+            continue
+        syl = token_syllable(tok)
+        if syl is None:
+            continue
+        v = vowels.get(syl, syl)
+        c = consonants.get(syl, v)
+        suffix = suffix_for_pitch(pitch, suffixes)
+        cv_alias = None
+        vc_alias = None
+        if after_rest or prev_vowel is None:
+            for a in ("- %s" % syl, "%s -" % syl, syl):
+                if get(entries, a, suffix) is not None:
+                    cv_alias = a
+                    break
+        else:
+            for a in ("%s %s" % (prev_vowel, c),
+                      "%s %s" % (prev_vowel, v),
+                      "%s %s" % (prev_vowel, syl)):
+                if get(entries, a, suffix) is not None:
+                    vc_alias = a
+                    break
+            for a in (syl, "- %s" % syl, "%s -" % syl):
+                if get(entries, a, suffix) is not None:
+                    cv_alias = a
+                    break
+        plan.append(dict(token=tok, syllable=syl, vowel=v, cons=c, suffix=suffix,
+                         pitch=pitch, target_dur=dur, cv_alias=cv_alias,
+                         vc_alias=vc_alias, first=(prev_vowel is None)))
+        prev_vowel = v
+        after_rest = False
+    return plan
+
+
+def build(args):
+    entries, vowels, consonants = load_bank(args.bank)
+    suffixes = {"B3": 59.195, "D#4": 63.133, "G#4": 68.203}
+    if args.suffixes:
+        suffixes = {}
+        for kv in args.suffixes.split(","):
+            k, v = kv.split(":")
+            suffixes[k] = float(v)
+    phoneset = set(json.load(open(args.phoneset, encoding="utf-8"))) if args.phoneset else None
+
+    seg = json.load(open(args.score, encoding="utf-8"))
+    if isinstance(seg, list):
+        seg = seg[0]
+    plan = plan_units(seg, entries, vowels, consonants, suffixes,
+                      pitch_mode=args.pitch_mode, max_sec=args.max_sec,
+                      body_ms=args.cv_body_ms)
+    if not plan:
+        raise SystemExit("no notes planned")
+
+    cache = {}
+    units, kept, audit = [], [], []
+    tmpdir = tempfile.mkdtemp(prefix="mureka_cvvc_")
+    try:
+        for it in plan:
+            if it["cv_alias"] is None:
+                sys.stderr.write("  ! no CV alias for %r, skipped\n" % it["syllable"])
+                continue
+            cv_entry = get(entries, it["cv_alias"], it["suffix"])
+            cv, sr = cv_body(cv_entry, cache, body_ms=args.cv_body_ms,
+                             first=it["first"] and not args.no_first_inhale_keep)
+            tile = np.zeros(0, np.float32)
+            if it["vc_alias"]:
+                vc_entry = get(entries, it["vc_alias"], it["suffix"])
+                if vc_entry is not None:
+                    vc, sr = vc_part(vc_entry, cache, max_ms=args.vc_max_ms)
+                    if len(vc) > 0:
+                        tile = xfade_concat_two(vc, cv, int(args.xfade_ms * sr / 1000.0))
+                        audit.append(dict(kind="VC", alias="%s_%s" % (it["vc_alias"], it["suffix"]),
+                                          wav=os.path.relpath(os.path.join(vc_entry.set_dir, vc_entry.wav), args.bank),
+                                          offset_ms=round(vc_entry.offset, 1),
+                                          cutoff_ms=round(vc_entry.cutoff, 1),
+                                          preutter_ms=round(vc_entry.preutterance, 1)))
+            if len(tile) == 0:
+                # no transition sample: keep the CV whole (consonant included)
+                cv, sr = cv_body(cv_entry, cache, body_ms=args.cv_body_ms, first=True)
+                tile = cv
+            # unit length cap / fade out to kill the breath tail
+            cap = int(args.unit_max_ms * sr / 1000.0)
+            if len(tile) > cap:
+                tile = tile[:cap].copy()
+            fo = min(len(tile), int(60 * sr / 1000.0))
+            if fo:
+                tile[-fo:] *= np.linspace(1.0, 0.0, fo, dtype=np.float32)
+            # level
+            rms, _ = bp.rms_frames(tile, sr, 10)
+            voiced = rms[rms > rms.max() * 0.1] if len(rms) else rms
+            cur = float(np.sqrt((voiced.astype(np.float64) ** 2).mean())) if len(voiced) else 0.0
+            if cur > 1e-6:
+                tile *= (10.0 ** (-20.0 / 20.0)) / cur
+            # pitch
+            take_pitch = suffixes[it["suffix"]]
+            if args.pitch_mode == "natural":
+                semi = 0.0
+                out_pitch = take_pitch
+            else:
+                semi = it["pitch"] - take_pitch
+                out_pitch = float(it["pitch"])
+            y = bp.pitch_shift_24k(tile, sr, semi, use_formant=True, tmpdir=tmpdir)
+            units.append(y)
+            kept.append(dict(token=it["token"], pitch=out_pitch))
+            audit.append(dict(kind="CV", alias="%s_%s" % (it["cv_alias"], it["suffix"]),
+                              wav=os.path.relpath(os.path.join(cv_entry.set_dir, cv_entry.wav), args.bank),
+                              offset_ms=round(cv_entry.offset, 1),
+                              cutoff_ms=round(cv_entry.cutoff, 1)))
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+    if not units:
+        raise SystemExit("no units rendered")
+
+    xfade = max(1, int(args.xfade_ms * SR_OUT / 1000.0))
+    audio, lens = bp.crossfade_concat(units, xfade)
+    tail = int(args.tail_silence_ms * SR_OUT / 1000.0)
+    if tail:
+        audio = np.concatenate([audio, np.zeros(tail, dtype=np.float32)])
+    peak = float(np.abs(audio).max())
+    if args.normalize and peak > 1e-6:
+        audio *= 10.0 ** (-1.5 / 20.0) / peak
+
+    os.makedirs(os.path.dirname(os.path.abspath(args.out_wav)), exist_ok=True)
+    bp.write_wav(args.out_wav, SR_OUT, audio)
+
+    # metadata
+    n = len(units)
+    durations = []
+    for i, ln in enumerate(lens):
+        durations.append((ln - xfade) / float(SR_OUT) if i < n - 1 else ln / float(SR_OUT))
+    if tail:
+        durations.append(tail / float(SR_OUT))
+    toks = [k["token"] for k in kept]
+    pit = [int(round(k["pitch"])) for k in kept]
+    ty = ["2"] * len(kept)
+    if tail:
+        toks.append("<SP>")
+        pit.append(0)
+        ty.append("1")
+    total_dur = 0.0
+    for d in durations:
+        total_dur += d
+    frames = int(total_dur * SR_OUT / HOP)
+    f0 = np.zeros(frames)
+    bounds = np.cumsum([0.0] + durations)
+    for i, k in enumerate(kept):
+        i0 = int(bounds[i] * FPS)
+        i1 = max(i0 + 1, min(frames, int(math.ceil(bounds[i + 1] * FPS))))
+        f0[i0:i1] = 440.0 * 2.0 ** ((k["pitch"] - 69) / 12.0)
+    meta = [{
+        "index": "mureka_cvvc_prompt",
+        "language": "Mandarin",
+        "time": [0, round(len(audio) * 1000.0 / SR_OUT, 3)],
+        "duration": " ".join("%.12f" % d for d in durations),
+        "text": " ".join(k["token"][3:] for k in kept),
+        "phoneme": " ".join(toks),
+        "note_pitch": " ".join(str(p) for p in pit),
+        "note_type": " ".join(ty),
+        "f0": " ".join("%.1f" % x for x in f0),
+    }]
+    if args.omit_f0:
+        meta[0].pop("f0", None)
+    os.makedirs(os.path.dirname(os.path.abspath(args.out_meta)), exist_ok=True)
+    with open(args.out_meta, "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False, indent=1)
+    if args.audit_json:
+        with open(args.audit_json, "w", encoding="utf-8") as f:
+            json.dump(audit, f, ensure_ascii=False, indent=1)
+
+    vc_count = sum(1 for a in audit if a["kind"] == "VC")
+    print("prompt: %s  %.2fs  %d units (%d VC + %d CV)  frames=%d" % (
+        args.out_wav, len(audio) / SR_OUT, n, vc_count, n - vc_count, frames))
+    print("meta  : %s" % args.out_meta)
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--bank", required=True)
+    ap.add_argument("--score", required=True, help="SoulX target meta json")
+    ap.add_argument("--out-wav", required=True)
+    ap.add_argument("--out-meta", required=True)
+    ap.add_argument("--audit-json", default="")
+    ap.add_argument("--phoneset", default="build/ref/phone_set.json")
+    ap.add_argument("--suffixes", default="",
+                    help="override recorded pitches, e.g. 'B3:59.195,D#4:63.133,G#4:68.203'")
+    ap.add_argument("--pitch-mode", choices=["target", "natural"], default="target",
+                    help="target = shift each unit to its note pitch (U2, recommended)")
+    ap.add_argument("--max-sec", type=float, default=0.0)
+    ap.add_argument("--tail-silence-ms", type=float, default=500.0)
+    ap.add_argument("--cv-body-ms", type=float, default=380.0,
+                    help="vowel body kept from each CV sample (after the vowel onset)")
+    ap.add_argument("--vc-max-ms", type=float, default=280.0)
+    ap.add_argument("--unit-max-ms", type=float, default=900.0)
+    ap.add_argument("--xfade-ms", type=float, default=35.0)
+    ap.add_argument("--no-first-inhale-keep", action="store_true",
+                    help="(reserved) do not keep the phrase-initial consonant region")
+    ap.add_argument("--omit-f0", action="store_true")
+    ap.add_argument("--normalize", action="store_true", default=True)
+    args = ap.parse_args(argv)
+    return build(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

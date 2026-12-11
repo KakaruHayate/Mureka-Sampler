@@ -161,6 +161,62 @@
 
 ---
 
+## 4.6 第三轮：CVVC 规则版（V1，当前主路径）
+
+根据听感反馈修正三点：
+
+1. **不去重**：用到的每次采样都要进 prompt（规则要求）；
+2. **不要每个字都带吸气/呼气**：上一版每个音都取 `- X`（句首采样，带录音吸气），
+   而且没处理采样尾部的换气；
+3. **要用 CVVC 的连续段**：按 OpenUtau 的
+   `ChineseCVVCPhonemizer.cs` + 音源 `presamp.ini` 的规则选 alias，用 VC/VV 采样做
+   音与音之间的衔接，而不是自己启发式地每音节取一个 CV。
+
+实现：`tools/build_cvvc_prompt.py`。
+
+- `presamp.ini [VOWEL]`：音节→韵母类（`xiang→ang`）；`[CONSONANT]`：音节→声母类
+  （`xiang→xy`）；
+- 句首/休止后：CV = `- {syllable}`（只有这里允许句首吸气）；
+- 其余：**VC** = `{prevVowel} {consonantClass}`（如 `ang w`、`a xy`），取不到退
+  `{prevVowel} {currVowel}`（VV，如 `a ang`）；**CV** = `{syllable}`；
+- **VC/VV 只取衔接段** `[offset+preutterance, end]`：本音源 VC 布局是
+  `[前一个韵母][声母]`，preutterance 正好是分界。这样用到真实衔接录音，又不会把前一个
+  韵母再回放一遍（否则每个字前会"回响"上一字）；
+- **CV 只取韵母体**：从 `offset+preutterance` 起最多 380ms，60ms 淡出 → 去掉尾部换气；
+- 不使用 `R/R0` 尾吸采样；30–35ms 等功率交叠；0.5s 尾静音；每段响度归一；
+- 每个 unit 移到对应音符音高（rubberband，保 formant）。
+
+结果（melody 模式，同一 target）：
+
+| 用例 | 参考 | prompt 组成 | prompt 长度 | ±50c | 中位音分 | MFCC | 墙钟 |
+|---|---|---|---|---|---|---|---|
+| 6.7s | **V1** | 18 unit（2 CV + 16 VC） | 6.1s | **94.4%** | 10.3 | **0.713** | 2.0s |
+| 6.7s | E1 前缀 2.2s（对照） | 8 采样 | 3.4s | 94.5% | 7.5 | 0.749 | 1.7s |
+| 51s | **V1** | 77 unit（8 CV + 69 VC） | 27.2s | **97.2%** | 7.8 | **0.898** | 11.0s |
+| 51s | E5 前缀 5s（对照） | 15 采样 | 7.2s | 97.2% | 7.7 | 0.887 | 9.1s |
+
+对比上一版（同样是规则版，但每音节一个 CV、去重、不去呼吸）：
+
+| 用例 | 旧版 U2 | V1 |
+|---|---|---|
+| 6.7s | 94.3% / MFCC 0.615 / prompt 10.6s | 94.4% / **0.713** / **6.1s** |
+| 51s | 97.0% / 0.918 / prompt 27.5s | 97.2% / 0.898 / 27.2s |
+
+结论：
+
+1. **V1 的"连续段 + 无逐字呼吸"由构造保证**，不再靠调参；短例曲 MFCC 从 0.615 提到
+   0.713，prompt 还更短；
+2. 不去重没有让质量变差（长句 27.2s 反而略短），VC 只取衔接段是长度可控的关键；
+3. 短例曲的"音色不一样"来自旧版把 15 个音节全取成了 B3 区句首 CV（带吸气）——
+   **不是音源不同**；V1 的 prompt 全部来自同一音源，且页面里带 alias/wav 溯源可查；
+4. 仍待确认的听感项：VC 衔接段的 preutterance 分界是否对所有声母都合适（爆破音/擦音
+   可能不同）；必要时按声母类给不同 `vc_max_ms`。
+
+**demo 页**：`out/phase2/demo/index.html` 已换成 V1（参考音频 + prompt 溯源 + MIDI
+钢琴卷帘/F0 + 方波曲谱预听 + 四列结果对比）。
+
+---
+
 ## 5. 可复现命令
 
 ```powershell
@@ -179,10 +235,19 @@ python tools\build_prompt.py `
 # 1b) 规则版（本乐句用到的所有采样；U1 原音高 / U2 移到首次出现音高）
 python tools\build_prompt.py `
   --bank "data\voicebanks\东方栀子_Era_CVVCHN -酡颜-" --bank-sub "- cv" `
-  --score build\ref\target_meta.json --used-samples --used-pitch natural `
+  --score build\ref\target_meta.json --used-samples --used-pitch target `
   --tail-silence-ms 500 `
   --out-wav _research\phase2-exp\out\prompt_used.wav `
   --out-meta _research\phase2-exp\out\prompt_used.json
+
+# 1c) 第三轮 / 当前主路径：CVVC 规则版（按 OpenUtau ChineseCVVCPhonemizer + presamp.ini
+#     选 alias，VC 只取衔接段、CV 只取韵母体、不去重）
+python tools\build_cvvc_prompt.py `
+  --bank "data\voicebanks\东方栀子_Era_CVVCHN -酡颜-" `
+  --score build\ref\target_meta.json `
+  --out-wav _research\phase2-exp\out\prompt_cvvc.wav `
+  --out-meta _research\phase2-exp\out\prompt_cvvc.json `
+  --audit-json _research\phase2-exp\out\prompt_cvvc.audit.json
 
 # 2) 合成（melody 模式；target 用 example 谱面）
 python -c "import sys; sys.path.insert(0,'_research/phase2-exp'); import synth; \
@@ -265,10 +330,15 @@ python tools\score_to_meta.py --score _research\phase2-exp\out\zh_score.json `
 
 ## 9. 已知不足
 
-1. **无法主观听辨**（本阶段由 agent 完成），所有"听感"结论都只是指标代理；成片已
-   放入 `out/phase2/listen/`，需要人耳确认（尤其中文咬字、参考 artifact 是否被复刻）；
-2. MFCC 相似度是内容相关的粗代理，不是说话人验证（没有可用的 speaker embedding 模型）；
-3. 参考音频是"拼接出来的演唱"，没有真实换气/颤音/动态；模型的演唱态主要来自
+1. **无法主观听辨**（本阶段由 agent 完成），所有"听感"结论都只是指标代理；成片、
+   prompt 与对比页在 `out/phase2/`，需要人耳确认（尤其中文咬字、V1 的 VC 衔接是否自然、
+   MFCC 相似度是否对应真实听感）；
+2. **VC 切割规则是近似**：用 `offset+preutterance` 作为"前一个韵母/衔接段"分界，
+   对爆破音/擦音都成立；但没有复刻 OpenUtau 的 `vcLen`/overlap 混音时序（prompt 只是
+   参考音频，时序近似可接受）；
+3. MFCC 相似度是内容相关的粗代理，不是说话人验证（没有可用的 speaker embedding 模型）；
+4. 参考音频是"拼接出来的演唱"，没有真实换气/颤音/动态；模型的演唱态主要来自
    训练分布而非参考；
-4. 只测了中文 + 一个音源；英文/粤语、其他音源（单音高、无 CVVC）未验证；
-5. 未测 `cfg` / `steps` / `seed` 对听感的影响（目前固定 32/3/2026）。
+5. 只测了中文 + 一个音源；英文/粤语、其他音源（单音高、CVV、VCV）未验证；
+6. 未测 `cfg` / `steps` / `seed` 对听感的影响（目前固定 32/3/2026）；
+7. 长乐句（>60s）需要按设计文档 §4.6 分窗，尚未实测分窗接缝。
