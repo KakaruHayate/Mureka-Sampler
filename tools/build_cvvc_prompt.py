@@ -145,9 +145,9 @@ def energy_onset(seg, sr, thresh_db=-30.0, lead_ms=12.0):
     return max(0, int(above[0]) * w - int(lead_ms * sr / 1000.0))
 
 
-def cv_body(entry, cache, body_ms=380.0, first=False, fade_in_ms=6.0, fade_out_ms=50.0,
+def cv_body(entry, cache, body_ms=380.0, first=False, fade_in_ms=0.0, fade_out_ms=0.0,
             thresh_db=-30.0):
-    """CV sample shaped as a vowel body.
+    """CV sample shaped as a vowel body (no fades; the phrase assembly crossfades).
 
     first=True keeps the consonant and trims the phrase-initial silence/inhale;
     otherwise we start at the vowel onset (the consonant came from the VC sample)
@@ -176,8 +176,8 @@ def cv_body(entry, cache, body_ms=380.0, first=False, fade_in_ms=6.0, fade_out_m
     return y, sr
 
 
-def vc_part(entry, cache, max_ms=280.0, fade_out_ms=25.0, thresh_db=-30.0):
-    """VC / VV transition sample, *without* the previous-vowel prefix.
+def vc_part(entry, cache, max_ms=280.0, thresh_db=-30.0):
+    """VC / VV transition sample, *without* the previous-vowel prefix and fades.
 
     In this bank the VC alias layout is [prev vowel][consonant] and its
     preutterance marks the boundary: region = offset + preutterance is where the
@@ -191,14 +191,7 @@ def vc_part(entry, cache, max_ms=280.0, fade_out_ms=25.0, thresh_db=-30.0):
     if len(seg) - start < int(0.02 * sr):
         start = energy_onset(seg, sr, thresh_db)
     end = min(len(seg), start + int(max_ms * sr / 1000.0))
-    y = seg[start:end].astype(np.float32).copy()
-    fi = min(len(y), int(3.0 * sr / 1000.0))
-    fo = min(len(y), int(fade_out_ms * sr / 1000.0))
-    if fi:
-        y[:fi] *= np.linspace(0.0, 1.0, fi, dtype=np.float32)
-    if fo:
-        y[-fo:] *= np.linspace(1.0, 0.0, fo, dtype=np.float32)
-    return y, sr
+    return seg[start:end].astype(np.float32).copy(), sr
 
 
 def xfade_concat_two(a, b, xfade):
@@ -223,15 +216,22 @@ def token_syllable(token):
 
 def plan_units(seg, entries, vowels, consonants, suffixes, pitch_mode="target",
                max_sec=0.0, body_ms=380.0):
-    """Return per-note plan: dict(alias_cv, alias_vc, suffix, pitch, token, dur)."""
+    """Return per-note plan: dict(alias_cv, alias_vc, suffix, pitch, token, dur).
+
+    note_type == 3 means "same syllable continued" (e.g. 为 为 / 群 群 in the
+    official meta): such a note is *not* a new sample -- it merges into the
+    previous note's duration and adds nothing to the plan, otherwise the prompt
+    would sing every held syllable twice.
+    """
     toks = seg["phoneme"].split()
     durs = [float(x) for x in seg["duration"].split()]
     pitches = [int(x) for x in seg["note_pitch"].split()]
+    types = [int(x) for x in seg["note_type"].split()]
     plan = []
     acc = 0.0
-    prev_vowel = None          # "-" means phrase start
+    prev_vowel = None          # None means phrase start
     after_rest = True
-    for tok, dur, pitch in zip(toks, durs, pitches):
+    for tok, dur, pitch, ty in zip(toks, durs, pitches, types):
         acc += dur
         if max_sec and acc > max_sec:
             break
@@ -241,6 +241,10 @@ def plan_units(seg, entries, vowels, consonants, suffixes, pitch_mode="target",
             continue
         syl = token_syllable(tok)
         if syl is None:
+            continue
+        if ty == 3 and plan:
+            # continuation of the previous syllable: no new sample, just longer
+            plan[-1]["target_dur"] += dur
             continue
         v = vowels.get(syl, syl)
         c = consonants.get(syl, v)
@@ -317,13 +321,12 @@ def build(args):
                 # no transition sample: keep the CV whole (consonant included)
                 cv, sr = cv_body(cv_entry, cache, body_ms=args.cv_body_ms, first=True)
                 tile = cv
-            # unit length cap / fade out to kill the breath tail
+            # no fades here: the phrase assembly crossfades every joint, and a
+            # per-unit fade-in/out is exactly what made a little "breath" before
+            # every syllable.  Only the final unit gets a fade-out (below).
             cap = int(args.unit_max_ms * sr / 1000.0)
             if len(tile) > cap:
                 tile = tile[:cap].copy()
-            fo = min(len(tile), int(60 * sr / 1000.0))
-            if fo:
-                tile[-fo:] *= np.linspace(1.0, 0.0, fo, dtype=np.float32)
             # level
             rms, _ = bp.rms_frames(tile, sr, 10)
             voiced = rms[rms > rms.max() * 0.1] if len(rms) else rms
@@ -332,11 +335,19 @@ def build(args):
                 tile *= (10.0 ** (-20.0 / 20.0)) / cur
             # pitch
             take_pitch = suffixes[it["suffix"]]
+            semi = it["pitch"] - take_pitch
             if args.pitch_mode == "natural":
                 semi = 0.0
                 out_pitch = take_pitch
+            elif args.pitch_mode == "capped":
+                # big downward shifts (short phrase sits below the bank's B3
+                # register) wreck the timbre; keep the recording's pitch instead
+                if abs(semi) > args.max_shift:
+                    semi = 0.0
+                    out_pitch = take_pitch
+                else:
+                    out_pitch = float(it["pitch"])
             else:
-                semi = it["pitch"] - take_pitch
                 out_pitch = float(it["pitch"])
             y = bp.pitch_shift_24k(tile, sr, semi, use_formant=True, tmpdir=tmpdir)
             units.append(y)
@@ -351,8 +362,15 @@ def build(args):
     if not units:
         raise SystemExit("no units rendered")
 
-    xfade = max(1, int(args.xfade_ms * SR_OUT / 1000.0))
+    xfade = max(1, int(args.join_xfade_ms * SR_OUT / 1000.0))
     audio, lens = bp.crossfade_concat(units, xfade)
+    # phrase-level only: fade in the very start, fade out the very end
+    fi = min(len(audio), int(5 * SR_OUT / 1000.0))
+    if fi:
+        audio[:fi] *= np.linspace(0.0, 1.0, fi, dtype=np.float32)
+    fo = min(len(audio), int(60 * SR_OUT / 1000.0))
+    if fo:
+        audio[-fo:] *= np.linspace(1.0, 0.0, fo, dtype=np.float32)
     tail = int(args.tail_silence_ms * SR_OUT / 1000.0)
     if tail:
         audio = np.concatenate([audio, np.zeros(tail, dtype=np.float32)])
@@ -425,15 +443,23 @@ def main(argv=None):
     ap.add_argument("--phoneset", default="build/ref/phone_set.json")
     ap.add_argument("--suffixes", default="",
                     help="override recorded pitches, e.g. 'B3:59.195,D#4:63.133,G#4:68.203'")
-    ap.add_argument("--pitch-mode", choices=["target", "natural"], default="target",
-                    help="target = shift each unit to its note pitch (U2, recommended)")
+    ap.add_argument("--pitch-mode", choices=["target", "natural", "capped"], default="capped",
+                    help="target = shift every unit to its note pitch; natural = keep the "
+                         "recorded pitch; capped = only shift when |semitones| <= --max-shift "
+                         "(default: capped, because large downward shifts degrade timbre)")
+    ap.add_argument("--max-shift", type=float, default=3.0,
+                    help="max |semitones| to shift in --pitch-mode capped")
     ap.add_argument("--max-sec", type=float, default=0.0)
     ap.add_argument("--tail-silence-ms", type=float, default=500.0)
     ap.add_argument("--cv-body-ms", type=float, default=380.0,
                     help="vowel body kept from each CV sample (after the vowel onset)")
     ap.add_argument("--vc-max-ms", type=float, default=280.0)
     ap.add_argument("--unit-max-ms", type=float, default=900.0)
-    ap.add_argument("--xfade-ms", type=float, default=35.0)
+    ap.add_argument("--xfade-ms", type=float, default=8.0,
+                    help="VC -> CV joint crossfade inside one unit")
+    ap.add_argument("--join-xfade-ms", type=float, default=10.0,
+                    help="crossfade between consecutive units; keep it short, otherwise the "
+                         "fricative/aspirated onset swells in like an inhale")
     ap.add_argument("--no-first-inhale-keep", action="store_true",
                     help="(reserved) do not keep the phrase-initial consonant region")
     ap.add_argument("--omit-f0", action="store_true")

@@ -161,7 +161,7 @@
 
 ---
 
-## 4.6 第三轮：CVVC 规则版（V1，当前主路径）
+## 4.6 第三轮：CVVC 规则版（V1/V2，已被 §4.7 的 V3 取代）
 
 根据听感反馈修正三点：
 
@@ -217,6 +217,40 @@
 
 ---
 
+## 4.7 第四轮：V3（延续音合并 + capped 移调 + 10ms 短交叠）——当前主路径
+
+第三轮试听反馈的三个问题与修正：
+
+| 反馈 | 原因 | V3 修正 |
+|---|---|---|
+| "为 为 / 群 群"这种转音被唱两遍 | 没处理 `note_type=3`（同一音节延续），把它当成了新音 | 延续音合并进前一个 unit，不新增采样（短句 18→15 unit，51s 曲 77→64 unit）|
+| 每个字之前还有吸气 | unit 间 35–60ms 长交叠 + per-unit 淡入淡出：擦音/送气声在淡入里听成吸气；60ms 尾淡出又在字间造成凹陷 | unit 内只做 8ms（VC→CV），**unit 间 10ms**；句首 5ms、句尾 60ms 各一次；去掉所有 per-unit 淡入淡出 |
+| 短例区移调后"像男人" | 短句目标音域（D3–G#3）比音源录音（B3/D#4/G#4）低 3–9 半音，硬移调改变听感；`rubberband formant=preserved` 只能部分缓解 | 默认 **capped**：`|半音|≤3` 才移，否则保留录音原调；prompt 音域不必等于目标音域，音高由 target f0 控制 |
+
+结果：
+
+| 用例 | 参考 | prompt | ±50c | 中位音分 | MFCC | 墙钟 |
+|---|---|---|---|---|---|---|
+| 6.7s | **V3 capped（默认）** | 6.0s | 92.0% | 9.2 | 0.670 | 2.1s |
+| 6.7s | V3 target（对照，下移 3–9 半音） | 5.9s | 93.7% | 9.8 | 0.715 | 1.8s |
+| 6.7s | E1 前缀 2.2s | 3.4s | 94.5% | 7.5 | 0.749 | 1.7s |
+| 51s | **V3 capped（默认）** | 25.8s | 96.6% | 8.1 | 0.888 | 11.4s |
+| 51s | V3 target（对照） | 25.8s | 96.8% | 8.2 | 0.890 | 11.3s |
+| 51s | E5 前缀 5s | 7.2s | 97.2% | 7.7 | 0.887 | 9.1s |
+
+结论：
+
+1. **延续音合并是正确性修正**，不是调参；不合并就是"把长音唱两遍"。
+2. **10ms 短交叠**去掉了"字前吸气"（35–60ms 交叠会把擦音淡入成吸气）；spectrogram 上
+   字间只剩正常的塞音闭锁，不再是能量凹陷。
+3. **capped 移调**：短句 MFCC 虽然略低于 target（0.670 vs 0.715），但听感更接近音源
+   （target 是下移 3–9 半音后的低音区）；长句两者几乎一样（0.888 vs 0.890），默认
+   capped 兼顾两种情况。
+4. 说明我们并没有"忘记保共振峰"：`rubberband` 已带 `formant=preserved`（对比
+   `formant=shifted` 输出确实不同），但大移调仍会改变音区听感 —— 所以策略上限制移调量。
+
+---
+
 ## 5. 可复现命令
 
 ```powershell
@@ -240,11 +274,11 @@ python tools\build_prompt.py `
   --out-wav _research\phase2-exp\out\prompt_used.wav `
   --out-meta _research\phase2-exp\out\prompt_used.json
 
-# 1c) 第三轮 / 当前主路径：CVVC 规则版（按 OpenUtau ChineseCVVCPhonemizer + presamp.ini
-#     选 alias，VC 只取衔接段、CV 只取韵母体、不去重）
+# 1c) 第四轮 / 当前主路径：CVVC 规则版（按 OpenUtau ChineseCVVCPhonemizer + presamp.ini
+#     选 alias，VC 只取衔接段、CV 只取韵母体、延续音合并、capped 移调）
 python tools\build_cvvc_prompt.py `
   --bank "data\voicebanks\东方栀子_Era_CVVCHN -酡颜-" `
-  --score build\ref\target_meta.json `
+  --score build\ref\target_meta.json --pitch-mode capped `
   --out-wav _research\phase2-exp\out\prompt_cvvc.wav `
   --out-meta _research\phase2-exp\out\prompt_cvvc.json `
   --audit-json _research\phase2-exp\out\prompt_cvvc.audit.json
