@@ -301,6 +301,32 @@ mureka-synth 替换时需要新增（而不是修改）的能力位：`sample_ra
 / **6.0s**；51s 乐句 → 64 个 unit（8 CV + 56 VC，已合并 13 个延续音）/ **25.8s**。
 更长的乐句按 §4.6 分块。
 
+### 4.4b WL 模式：用 worldline 把目标谱面"粗渲染"成等长参考
+
+V3 的 prompt 长度由采样决定，和 target 不等长。另一种做法是直接把目标谱面当作
+"要粗唱一遍的曲子"：
+
+1. 按 §4.4 的 CVVC 规则为每个 note 选采样（句首 `- X`，其余用该 note 的 CV/VC）；
+2. 用 **OpenUtau 自带的 Worldline 库**（`worldline.dll`，MIT；WORLD 分析 + 以目标 F0
+   重新合成）把每个 note 的采样**拉伸/移调到该 note 的目标时值与音高**；formant 在
+   谱包络里，所以移调/拉伸不改变音色；
+3. 按目标时间轴拼接，空拍留静音；`note_type=3` 的延续音**不重唱**，直接把前一个音
+   拉到合并后的长度；
+4. 输出与 target **严格等长**（`frames*480` 样本；实测短句 334/334、长句 2547/2547 帧），
+   prompt meta 与 target meta 逐帧对齐。
+
+两种参考的取舍（51s 例曲）：
+
+| 模式 | prompt 长度 | 与 target 等长 | ±50c | MFCC | 墙钟 |
+|---|---|---|---|---|---|
+| V3（交叠拼接） | 25.8s | 否 | 96.6% | 0.888 | 11.4s |
+| **WL（worldline 粗渲染）** | 50.9s | **是** | 97.0% | 0.687 | 16.0s |
+
+WL 的音高跟随更好、时间轴完全对齐，但 WORLD 重合成会损失一点音色细节（MFCC 代理
+明显下降），且 prompt 与 target 同长使推理变慢（51s 曲 11.4→16.0s）。因此：
+**默认 V3，WL 作为 A/B 选项与"未来后端（mureka-synth）需要等长参考"时的候选**。
+短句上 WL 的音色代理也更低（0.617 vs V3 0.670），但音高 94.6% vs 92.0%。
+
 > 上一版（U1/U2）的教训写在这里：它每个字都取 `- X`（句首采样，带吸气）、只取 CV、
 > 并且去重，所以（a）每个字都有吸气/呼气声；（b）完全没有连续段；（c）短句时 15 个
 > 采样全落在 B3 区，听起来和音源其他音区"不像"。V1 用上面的规则修掉了这三点。
@@ -471,6 +497,7 @@ portamento。**不 fork 时这些信息都在 resampler 参数里**：第 13 个
 | S4b | 整段目标当 prompt（负对照） | 8.4s | 内容泄漏风险 |
 | S5 | 多音阶音节库（B3/D#4/G#4 混排） | ~14s | 判别性实验：跨音域参考是否有益 |
 | **V3** | **CVVC 规则版 + 延续音合并 + 10ms 短交叠 + capped 移调（默认）** | 6.0 / 25.8s | **主路径**；连续、无逐字吸气/尾气、音色不被大移调带偏 |
+| **WL** | **目标谱面 worldline 粗渲染：每个 note 的采样用 WORLD 拉伸/移调到目标时值/音高，与 target 严格等长** | = target | **A/B 选项**；帧对齐、音高跟随略好，但 WORLD 重合成损音色、推理变慢 |
 | V1/V2 | 同规则但未合并延续音、长交叠 + per-unit 淡入、目标音高 | 6.1 / 27.2s | 历史对照（"为为/群群"重复、字前吸气、短句偏男）|
 | U1/U2 | 旧版：每音节一个 `- X` 句首 CV，去重 | 10.6 / 27.5s | 历史对照（每字带吸气、无连续段）|
 
@@ -539,6 +566,8 @@ MFCC 均值/方差余弦（越大越像）。
    淡入里听起来就是吸气。改成 unit 内 8ms、unit 间 10ms 后消失。
 4. **模式比参考更关键**：melody 92–97% vs score 68–88%。
 5. 参考音频仍要**响度归一**、**整体 0.5s 尾静音**；更长乐句按 §4.6 分窗。
+6. **WL（§4.4b）提供"与 target 等长"的参考**：音高跟随略好（97.0%），但 WORLD 重合成
+   损音色（MFCC 0.687）、prompt 同长使推理变慢；默认 V3，WL 留作 A/B 与后端对齐候选。
 
 **对比 demo 页**（仿 mureka-synth demo：参考音频 + MIDI 可视化 + 结果 + prompt 溯源）：
 `out/phase2/demo/index.html`（本地生成，不进 git）。
@@ -548,6 +577,7 @@ MFCC 均值/方差余弦（越大越像）。
 | 模式 | prompt 来源 | 用途 | 备注 |
 |---|---|---|---|
 | **V3（默认）** | 本乐句每个音的 CVVC 构造：句首 `- X`，其余 `VC + CV 韵母体`；延续音（type=3）合并；**capped 移调**（≤3 半音） | 主路径 | 连续、无逐字呼吸、短句不被移调带偏、可审计 |
+| **WL（A/B）** | 目标谱面 worldline 粗渲染：每 note 采样 WORLD 拉伸/移调到目标时值/音高，与 target 严格等长 | 需要帧对齐/等长参考时 | 音高跟随略好；WORLD 损音色、推理慢 |
 | V3-target | 同 V3，但全部移到目标音高 | 目标音域接近音源时（长句） | rubberband 保 formant，但大移调仍会改变听感 |
 | U1/U2（历史） | 每音节一个 CV 采样，去重 | 只作对照 | 每字带吸气、无连续段 |
 | E5（对照/回退） | 目标前 5s 的拼接粗渲染 | 规则放宽或 A/B | 上一轮最优，非规则组 |
@@ -558,7 +588,7 @@ MFCC 均值/方差余弦（越大越像）。
 
 ### 6.5 参考音频管线的交付物
 
-两个工具：
+三个工具：
 
 1. `tools/build_cvvc_prompt.py`（**主路径**）—— 按 OpenUtau ChineseCVVCPhonemizer +
    `presamp.ini` 的规则选 alias，VC/VV 只取衔接段、CV 只取韵母体，不去重：
@@ -573,6 +603,9 @@ MFCC 均值/方差余弦（越大越像）。
    ```
 2. `tools/build_prompt.py`（旧版/实验用）—— 单韵母、音节库、目标前缀粗渲染、
    `--used-samples` 等模式。
+3. `tools/build_worldline_prompt.py`（WL，等长参考）—— 同上选采样，再用
+   `tools/worldline.py`（OpenUtau `worldline.dll` 的 ctypes 封装）做 WORLD 拉伸/移调，
+   按目标时间轴拼成与 target 严格等长的参考 + meta（帧对帧对齐）。
 
 已验证：prompt 的 meta 帧数与 wav 严格自洽（`svs_cli` 的长度检查）；V1 短例曲
 6.1s / 长例曲 27.2s。复现命令见 [`EXPERIMENTS.md`](EXPERIMENTS.md)。
@@ -644,7 +677,7 @@ MFCC 均值/方差余弦（越大越像）。
 | 设计（本文） | `docs/phase2/DESIGN.md` |
 | 调研 | `docs/phase2/research-{openutau,hifisampler,landscape}.md`、`voicebank-inventory.md`、`svs-meta-format.md` |
 | 实验报告 | `docs/phase2/EXPERIMENTS.md` |
-| 工具 | `tools/build_cvvc_prompt.py`（**主路径**：CVVC 规则版 prompt + audit 溯源）、`tools/build_prompt.py`（旧版/实验：单韵母/音节库/前缀粗渲染/`--used-samples`）、`tools/score_to_meta.py` + `tools/test_score_to_meta.py`（score→meta）、`tools/vb_inventory.py`（音源清单） |
+| 工具 | `tools/build_cvvc_prompt.py`（**主路径**：CVVC 规则版 prompt + audit 溯源）、`tools/build_worldline_prompt.py` + `tools/worldline.py`（**WL**：worldline 粗渲染、与 target 等长的参考）、`tools/build_prompt.py`（旧版/实验：单韵母/音节库/前缀粗渲染/`--used-samples`）、`tools/score_to_meta.py` + `tools/test_score_to_meta.py`（score→meta）、`tools/vb_inventory.py`（音源清单） |
 | 听感包 | `out/phase2/listen/`（18 段，16-bit 归一化；**不进 git**）|
 | 对比 demo 页 | `out/phase2/demo/index.html`（仿 mureka-synth demo：参考音频 + prompt 溯源 + MIDI 钢琴卷帘/F0 + 结果对比；**不进 git**）|
 | 复现脚本 | `_research/phase2-exp/`（实验、评测、确定性检查、demo 生成；不进 git） |
@@ -655,7 +688,9 @@ MFCC 均值/方差余弦（越大越像）。
 
 - OpenUtau：<https://github.com/stakira/OpenUtau>（研究副本 commit `ca5096d`）；
   CVVC 规则参考 `OpenUtau.Plugin.Builtin/ChineseCVVCPhonemizer.cs`（`presamp.ini` 的
-  `[VOWEL]`/`[CONSONANT]` 解析与 alias 选择）
+  `[VOWEL]`/`[CONSONANT]` 解析与 alias 选择）；WL 模式使用其 **Worldline** 原生库
+  （`runtimes/<rid>/native/worldline.dll`，MIT，未 vendored，脚本通过
+  `WORLDLINE_DLL` 或 `_research/OpenUtau` 定位）
 - hifisampler（melos 分支）：<https://github.com/openhachimi/hifisampler/tree/melos>
 - SoulX-Singer：<https://github.com/Soul-AILab/SoulX-Singer>，arXiv 2602.07803
 - mureka-synth 公开页：<https://mureka-synth.github.io/>

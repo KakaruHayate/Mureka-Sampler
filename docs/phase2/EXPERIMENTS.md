@@ -251,6 +251,38 @@
 
 ---
 
+## 4.8 第五轮：WL（worldline 粗渲染，与 target 等长）
+
+按"参考音频和生成音频等长 + 用 worldline 做拼接/拉伸粗处理 + 转音不重唱"的要求实现
+`tools/build_worldline_prompt.py`：
+
+1. 按 §4.6 的 CVVC 规则为每个 note 选采样（句首 `- X`，其余 CV/VC）；
+2. 每个 note 的采样用 OpenUtau 的 **Worldline**（WORLD 分析 + 指定 F0 重合成）拉伸/移调到
+   该 note 的目标时值与音高（formant 保留在谱包络里）；
+3. 按目标时间轴拼接：参考长度 = target 长度（`frames*480` 样本），空拍静音；
+4. `note_type=3` 延续音不重唱：直接把前一个音拉到合并后的长度；
+5. prompt meta 与 target meta 逐帧对齐（实测短句 334/334、长句 2547/2547 帧）。
+
+结果（melody）：
+
+| 用例 | 参考 | prompt 长度 | 与 target 等长 | ±50c | 中位音分 | MFCC | 墙钟 |
+|---|---|---|---|---|---|---|---|
+| 6.7s | **WL** | 6.68s | **是** | 94.6% | 7.4 | 0.617 | 2.0s |
+| 6.7s | V3 capped | 6.0s | 否 | 92.0% | 9.2 | 0.670 | 2.1s |
+| 51s | **WL** | 50.94s | **是** | 97.0% | 8.4 | 0.687 | 16.0s |
+| 51s | V3 capped | 25.8s | 否 | 96.6% | 8.1 | 0.888 | 11.4s |
+
+结论：
+
+1. **等长与帧对齐做到了**：prompt 与 target 帧数完全一致，音高跟随也略好（94.6/97.0%）；
+2. **代价**：WORLD 重合成丢细节（MFCC 代理 0.617/0.687 vs V3 0.670/0.888），且 prompt
+   与 target 同长 → 51s 曲推理 11.4s→16.0s；
+3. 因此默认仍是 V3；WL 作为 A/B 与"未来后端需要等长参考"的候选，demo 页两个都放；
+4. 若后续要提升 WL 音质，可换 `WorldSynthesisContinuousNoise`（R1.1，需要 hnsep 噪声
+   分离模型）或只在必要时（|拉伸比| 超出 0.8–1.25）才用 WORLD，其余保留原始采样。
+
+---
+
 ## 5. 可复现命令
 
 ```powershell
@@ -282,6 +314,15 @@ python tools\build_cvvc_prompt.py `
   --out-wav _research\phase2-exp\out\prompt_cvvc.wav `
   --out-meta _research\phase2-exp\out\prompt_cvvc.json `
   --audit-json _research\phase2-exp\out\prompt_cvvc.audit.json
+
+# 1d) 第五轮：WL（worldline 粗渲染、与 target 严格等长）。需要 OpenUtau 的
+#     runtimes/win-x64/native/worldline.dll，或用 WORLDLINE_DLL 指定。
+python tools\build_worldline_prompt.py `
+  --bank "data\voicebanks\东方栀子_Era_CVVCHN -酡颜-" `
+  --score build\ref\target_meta.json `
+  --out-wav _research\phase2-exp\out\prompt_wl.wav `
+  --out-meta _research\phase2-exp\out\prompt_wl.json `
+  --audit-json _research\phase2-exp\out\prompt_wl.audit.json
 
 # 2) 合成（melody 模式；target 用 example 谱面）
 python -c "import sys; sys.path.insert(0,'_research/phase2-exp'); import synth; \
