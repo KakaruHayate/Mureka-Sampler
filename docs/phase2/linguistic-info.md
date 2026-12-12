@@ -31,8 +31,9 @@
    Romanize 时去调（见 [`phonemizer-audit.md`](phonemizer-audit.md) §8.2）。
    这部分**不能从协议拿**，必须由我们自己的 G2P 补。
 4. **音符边界**协议不给，但**是 alias 序列的纯函数**：CV 类 alias 起一个新音，VC 类归属前一个音。
-   `+` 连音符在 OpenUtau 内部已被合并（`UPhoneme.Parent.Extends`），所以到协议层
-   `note_type` 恒为 2、时长已合并——我们 V6 里手写的 `note_type=3` 合并逻辑在 OpenUtau 路径上不需要。
+   `+` / `+~` 转音符在 OpenUtau 内部已被合并（`UPart.Validate`：`lyric.StartsWith("+")` 且紧邻
+   → `Extends`），所以到协议层 `note_type` 恒为 2、时长已合并、转音的音高移动留在 pitchbend 里。
+   决策 A 已采纳，唯一待验证点是"官方 meta 用 type 3，我们用合并 type 2"的听感差异（§4.3）。
 5. **melos 的实证**：它也是"整句化"的外部 resampler，但它是音色重绘（不放音素），
    所以从不需要音素身份；它证明了 **temp.bat 是唯一真相源**、**stub+sidecar+异步回填**是
    解决"必须立刻返回 wav"的正确姿势（§6）。我们是第一个真正需要音素信息的整句采样器。
@@ -46,7 +47,7 @@
 | `phoneme` | 每音 token 序列（`zh_<拼音><调>` / `yue_<粤拼><调>` / `en_<ARPA><重音>`），休止用 `<SP>` | alias → 音节 + 我们自己的 G2P 补声调/重音 |
 | `duration` | 每音时长（秒，字符串逐项相加） | wavtool `dur@tempo` + resampler `length` |
 | `note_pitch` | 每音 MIDI 音高 | resampler `pitch`（音名） |
-| `note_type` | 1=休止、2=正常、3=同音延续 | OpenUtau 已合并延续 → 恒 2（`<SP>` 用 1） |
+| `note_type` | 1=休止、2=正常、3=同音延续（`-`/`+~`） | 决策 A：OpenUtau 已合并 → 恒 2（`<SP>` 用 1）；转音走 f0（§4.3） |
 | `f0` | 50 fps 基频（Hz） | `pitch` + `pitchbend`（5 tick 网格）解码 |
 | `text`（可选） | 显示用歌词 | 可从 alias 反推，模型不用 |
 
@@ -223,11 +224,58 @@ pitches[i] = round( 项目音高曲线(cent) - phone.tone * 100 )
 - 英语：`en_` 是"元音带 0/1/2 重音 + 辅音不带"，Arpasing 不输出重音位 → 需从
   G2P 词典（CMUdict 式）取，缺省填 0。
 
-### 4.3 音符边界 / `note_type`
+### 4.3 音符边界 / `note_type`（含 `+` 与 `+~` 的真实语义）
 
-- OpenUtau 在音素化之前就把 `+` 连音符合并进父音符（`UPhoneme.Parent.Extends`），
-  所以协议层看到的是"已合并时长"。**V6 里手写的 `note_type=3` 合并逻辑在 OpenUtau 路径上不需要**，
-  输出 meta 一律 `note_type=2`（休止写 `1`）。
+**OpenUtau 侧：任何以 `+` 开头的歌词都是"延续音"，只要与前一个音紧邻就被合并**
+（`OpenUtau.Core/Ustx/UPart.cs:157-165`）：
+
+```csharp
+if (note.Prev != null && note.Prev.End == note.position && note.lyric.StartsWith("+")) {
+    note.Extends = note.Prev.Extends ?? note.Prev;
+    note.Extends.ExtendedDuration = note.End - note.Extends.position;
+}
+```
+
+- `+` = 普通延长；`+~`（与 `+*`）= 同音节的"转音/复唱"标记——VOCALOID/SVP 的 `-`
+  在导入时就被映射成 `+~`（`SVP.cs:193`、`Midivs`/`MidiWriter.cs:210`、`MusicXML.cs:174-176`）；
+- 但判定只看 `StartsWith("+")`，所以**只要紧邻，`+` 与 `+~` 的合并结果完全一样**；
+- 两者只在"不紧邻"（音符重叠或有空隙）时才分道：此时不合并，`+~` 作为独立音符进入音素器，
+  被 `SyllableBasedPhonemizer.IsSyllableVowelExtensionNote`（`:1429`）认成"不占新音节"。
+  这条通路只对英语系（ARPAsing / VCCV / C+V / X-SAMPA）有意义；对中文 CVVC 它会拼出
+  `{prevV} +~` 这种不存在的 alias 直接报错。
+  **结论：在 zh / yue / ja 上 `+` ≡ `+~`**（与我们的实测一致）。
+
+**协议层看到什么**：合并后的父音符只有一个 phone，时长 = `ExtendedDuration`；
+而 `ResamplerItem.pitches` 是按整段算的（`phrase.pitches` 覆盖所有 uNotes，
+`PhraseSource.PhraseNotes` 会把延伸音符加回来），所以**第 13 参 pitchbend 天然包含转音的音高移动**。
+
+**决策 A（已采纳）：OpenUtau 路径 `note_type` 恒为 2，转音只由 f0 表达。**
+
+- 理由：合并发生在上游，协议层拿不到"这里原本是一个 `+~`"；而模型侧 `note_type` 只是
+  `nn.Embedding(256, type_dim)` 的一个特征（`soulxsinger.py:31,179`），不改变
+  `mel2note`/`<BOW>/<EOW>` 结构——所以"省掉 3"不会让谱面结构出错；
+- **待验证**：V6 实验喂的是**官方 meta（保留 type 3）**（51 s 例曲里有 13 个），
+  而 P0 路径会把转音并成"一个长 note(type 2)"，模型看到的音节边界数不同。
+  这是目前**唯一尚未听测的差异**，P1 必须先做 A/B：用同一批 phones 造两份 meta
+  ① 合并成 type 2 ② 按 pitchbend 的稳定音高段拆成 `2 + 3`，对比 ±50c / MFCC / 主观。
+
+**若 A 的 A/B 结果不佳，两条低成本补救（都不需要改 OpenUtau）**：
+
+1. **按 pitchbend 拆音**：在合并音符的音高曲线上找"稳定段"（例如连续 ≥ 80 ms 内变化
+   < 30 cent），把后段拆成 `note_type=3`，token/text 复制前一个——这正是官方 meta 的形状；
+2. 只在 `dur` 明显长于最短音符、且 f0 有 ≥ 1 半音级跳变时才拆，避免过度拆分。
+
+**一处需要说明的内部不一致**（代码层面，不影响听感结论）：
+
+| 位置 | 对 type 3 的处理 |
+|---|---|
+| `tools/score_to_meta.py` | 照官方约定：`-`/`~` → 3，token/text 取前一个音节，保留自己的时长与音高（`:688-710`） |
+| `tools/build_cvvc_prompt.py` | 只影响**参考音频**：`ty == 3` 的时长并入前一个 unit、不新增 unit（`:291-294`），避免"为为/群群"重复 |
+| `tools/mureka_sampler.py` | OpenUtau 路径：上游已合并 → 恒输出 2（`:1353-1377`） |
+
+`build_cvvc_prompt.py` 里累加的 `target_dur` 目前**只写不读**（stretching 时代遗留，见 §3.5 注），
+P1 清理时应删掉或改成"按需补静音"。
+
 - 音符边界 = **alias 序列的纯函数**：CV 类 alias（`- X`、`X`、`_X`）起一个新音，
   VC 类（`V C`、`V V`）归属**前一个音**的尾巴。P0 的 `plan` 就是这个规则。
 - 校验手段：`dur` 累加得到的音素区间，必须能拼成"音符时长 + 前导"——不一致就说明
@@ -294,6 +342,7 @@ pitches[i] = round( 项目音高曲线(cent) - phone.tone * 100 )
 | **P1a 确定性反查** | 解析 `src-{a}-{b}-{c}` → 离线 xxh32 索引；`offset` 精确定位；读 `@echo (i/N)` 得 `total`；音符边界改用"alias 归类 + `dur` 累加自检" | 任意乐句里 alias 反查 100% 唯一；`Σ dur` 与 `stp+env` 时间线误差 < 1 ms |
 | **P1b 语言学层** | 汉字→带调拼音/粤拼（独立于 alias）；英语 ARPA→加重音位；输出 meta 的 `phoneme` 由"token 表"生成而不是猜 | 短例曲/51 s 例曲的 token 序列与人工标注逐音一致（含声调） |
 | **P1c 非阻塞** | 照 melos 的 stub + sidecar + 回填，替换 P0 的"等锁"方案 | 渲染线程数=1 时也不超时；OpenUtau 里拖动播放不卡 |
+| **P1d `note_type` A/B** | 同一批 phones 造两份 meta：① 转音并成 type 2（决策 A）② 按 pitchbend 稳定段拆成 `2+3`；在 51 s 例曲的 13 处转音上对比 | ±50c / MFCC 不劣于 A，且主观上长转音不起音才选 ②；否则维持 A |
 
 **不做**：flags 走私（字符集不安全）、phonemizer 插件写文件（沙箱只读）、内建 C# resampler（等于 fork）。
 
