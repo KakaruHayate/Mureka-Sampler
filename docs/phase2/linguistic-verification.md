@@ -136,6 +136,9 @@ V8 说明"猜"不可行，于是本轮把通道做出来并验证到"能用"：
 - 英语：词表 100% 命中 CMUdict，**token 级 28/28 与官方完全一致**
   （`en_N-AH1-TH-IH0-NG` ← `nothing`），说明"文本→CMUdict→ARPAbet+重音位"这条链是准的，
   且**不需要 ONNX** 就能覆盖官方示例（OOV 才需要 `g2p.onnx`）。
+  本轮把这条链做进了发布路径：`score_to_meta.g2p_english` 现在会先试 `g2p_en`，
+  再退到 CMUdict（`$MUREKA_CMUDICT` → OpenUtau 的 `g2p-arpabet.zip` → `data/cmudict.dict`），
+  所以 **V7b 验证的就是实际会跑的函数**，且英语在库内词上零额外依赖。
 
 ### V8 超音段缺口（最重要的一条）
 
@@ -220,7 +223,8 @@ E4 明细：官方（type 3）96.2% / 合并（type 2）96.6%，中位音分都�
    而且本轮用的是**中文 prompt**（跨语），换粤语音源后应重测。
 3. **日文**：`phone_set` 无 `ja_*`，且 [`jp-song-pipeline.md`](jp-song-pipeline.md) 已证明
    ARPAbet 近似日语可懂度仅 42% → **不做**，等基座更新。
-4. **英语 OOV**：CMUdict 覆盖官方示例全部词，但真实歌词会有 OOV；
-   是否需要 `g2p.onnx`（+ OnnxRuntime 依赖）待定。
+4. **英语 OOV**：CMUdict（133 854 词）覆盖官方示例全部词，但真实歌词会有 OOV
+   （人名、生造词）。现在 OOV 会明确报错并提示装 `g2p_en`；
+   是否引入 `g2p.onnx`（+ OnnxRuntime 依赖）待定。
 5. **音源侧**：粤语/英语都还没有可用音源（只有中文 CVVC），所以本轮 V5/V6/V7 只验证到 token 链，
    真正的"用音源采样拼参考音频"要等粤/英音源到位。

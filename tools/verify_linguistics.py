@@ -445,11 +445,11 @@ def check_english(phones, exdir, cmudict_zip):
         for tok, word in zip(a["phoneme"], a["text"] + [""] * len(a["phoneme"])):
             if not tok.startswith("en_") or not word:
                 continue
-            key = re.sub(r"[^a-z']", "", word.lower())
-            phones_list = cmu.get(key)
-            if not phones_list:
+            try:
+                mine = s2m.g2p_english(word)
+            except Exception:
+                mismatch.append({"word": word, "error": "no G2P"})
                 continue
-            mine = "en_" + "-".join(phones_list)
             if mine == tok:
                 agree += 1
             else:

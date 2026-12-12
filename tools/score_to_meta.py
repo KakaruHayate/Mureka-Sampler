@@ -286,6 +286,66 @@ def _g2p_en_backend():
         return None
 
 
+_CMUDICT_CACHE: Optional[dict] = None
+
+
+def _cmudict_backend():
+    """CMUdict word list, from OpenUtau's bundled g2p pack or a plain dict file.
+
+    OpenUtau ships ``dict.txt`` (CMUdict 0.07, ~134k words) inside
+    ``g2p-arpabet.zip``; using it keeps the English G2P dependency-free for
+    in-vocabulary words (the ONNX model is only needed for OOV).  Verified to
+    reproduce every token of the official English examples
+    (``tools/verify_linguistics.py`` V7b).
+
+    Search order: ``$MUREKA_CMUDICT`` (``.zip`` or ``.txt``), then a checkout of
+    OpenUtau under ``_research/OpenUtau``, then ``data/cmudict.dict``.
+    """
+    global _CMUDICT_CACHE
+    if _CMUDICT_CACHE is not None:
+        return _CMUDICT_CACHE or None
+    here = os.path.dirname(os.path.abspath(__file__))
+    root = os.path.dirname(here)
+    candidates = []
+    env = os.environ.get("MUREKA_CMUDICT")
+    if env:
+        candidates.append(env)
+    candidates += [
+        os.path.join(root, "_research", "OpenUtau", "OpenUtau.Core", "G2p", "Data",
+                     "g2p-arpabet.zip"),
+        os.path.join(root, "data", "cmudict.dict"),
+        os.path.join(root, "data", "cmudict-0.7b"),
+    ]
+    for path in candidates:
+        if not os.path.isfile(path):
+            continue
+        try:
+            if path.lower().endswith(".zip"):
+                import zipfile
+                with zipfile.ZipFile(path) as z:
+                    text = z.read("dict.txt").decode("utf-8", errors="replace")
+            else:
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    text = f.read()
+        except Exception:  # pragma: no cover - unreadable pack
+            continue
+        words = {}
+        for line in text.splitlines():
+            if line.startswith(";;;"):
+                continue
+            parts = line.split("  ")
+            if len(parts) != 2:
+                continue
+            word, phones = parts[0].strip().lower(), parts[1].split()
+            if word and phones:
+                words.setdefault(word, phones)
+        if words:
+            _CMUDICT_CACHE = words
+            return words
+    _CMUDICT_CACHE = {}
+    return None
+
+
 def _cantonese_g2p():
     try:
         import ToJyutping  # type: ignore
@@ -359,19 +419,31 @@ def g2p_cantonese(chars: Sequence[str]) -> List[str]:
     return ["yue_" + str(item[1]) for item in rows]
 
 
-def g2p_english(word: str) -> str:
-    """One metadata token ``en_HH-ER0`` for an English word."""
+def g2p_english(word: str, use_cmudict: bool = True) -> str:
+    """One metadata token ``en_HH-ER0`` for an English word.
+
+    Tries ``g2p_en`` (which also covers OOV via a neural model), then a CMUdict
+    word list — OpenUtau ships one inside its G2P pack, so in-vocabulary English
+    needs no extra dependency.
+    """
+    key = _PUNCT_RE.sub("", str(word)).strip().lower()
     backend = _g2p_en_backend()
-    if backend is None:
-        raise ScoreError(
-            f"English lyric {word!r} needs g2p_en (pip install g2p_en) or an "
-            "explicit phone, e.g. {\"phone\": \"en_HH-ER0\"}"
-        )
-    phones = [str(p) for p in backend(word.lower())]
-    phones = [p for p in phones if p and not p.isspace()]
-    if not phones:
-        raise ScoreError(f"g2p_en produced no phones for {word!r}")
-    return "en_" + "-".join(phones)
+    if backend is not None:
+        phones = [str(p) for p in backend(key)]
+        phones = [p for p in phones if p and not p.isspace()]
+        if phones:
+            return "en_" + "-".join(phones)
+    if use_cmudict:
+        cmu = _cmudict_backend()
+        if cmu:
+            phones = cmu.get(key) or cmu.get(key.replace("'", ""))
+            if phones:
+                return "en_" + "-".join(phones)
+    raise ScoreError(
+        f"English lyric {word!r} is out of vocabulary for the CMUdict list; "
+        "install g2p_en (pip install g2p_en) for OOV words, or give an explicit "
+        "phone, e.g. {\"phone\": \"en_HH-ER0\"}"
+    )
 
 
 def pinyin_to_token(pinyin: str, tone_default: int) -> str:
