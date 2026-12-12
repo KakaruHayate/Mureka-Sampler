@@ -294,13 +294,25 @@ def _cantonese_g2p():
     return ToJyutping
 
 
-def g2p_mandarin(chars: Sequence[str]) -> List[str]:
+# 一 / 不 carry a citation tone in the training data: the official example
+# (music.json) tags 一 as ``zh_yi1`` in every occurrence, while pypinyin's phrase
+# dictionary applies the spoken sandhi for some words (一个 -> yi2, 不是 -> bu2).
+# ``sandhi="citation"`` (default) keeps the model in-distribution.
+_CITATION_TONE = {"\u4e00": "1", "\u4e0d": "4"}
+
+
+def g2p_mandarin(chars: Sequence[str], sandhi: str = "citation") -> List[str]:
     """One pinyin token (``zh_`` prefix, tone digit, ``u:`` for ü) per Hanzi.
 
     Runs over the whole lyric sentence so pypinyin can use phrase context, which
     is what the official g2p (``preprocess/tools/g2p.py``, g2pM) does.  Verified
     against the official example phonemes (see tools/test_score_to_meta.py).
+
+    ``sandhi``: ``"citation"`` (default) normalises 一/不 to their citation tones so
+    the tokens match the training data; ``"spoken"`` keeps pypinyin's sandhi.
     """
+    if sandhi not in ("citation", "spoken"):
+        raise ScoreError(f"sandhi must be 'citation' or 'spoken', got {sandhi!r}")
     backend = _pypinyin_backend()
     if backend is None:
         raise ScoreError(
@@ -322,7 +334,14 @@ def g2p_mandarin(chars: Sequence[str]) -> List[str]:
             f"pypinyin returned {len(flat)} syllables for {len(chars)} Hanzi "
             f"({sentence!r}); pass explicit pinyin/phone"
         )
-    return ["zh_" + _normalise_zh_syllable(str(s)) for s in flat]
+    out = []
+    for ch, syl in zip(chars, flat):
+        syl = str(syl)
+        if sandhi == "citation" and ch in _CITATION_TONE:
+            base = re.sub(r"[1-5]$", "", syl)
+            syl = base + _CITATION_TONE[ch]
+        out.append("zh_" + _normalise_zh_syllable(syl))
+    return out
 
 
 def g2p_cantonese(chars: Sequence[str]) -> List[str]:
