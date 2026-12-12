@@ -106,6 +106,7 @@ python _research\jp\run_transcribe.py            # 官方流程 + whisper 歌词
 | 音高跟随（YIN vs RMVPE，±50 音分内） | **80.2%**，中位偏差 **−1 音分** |
 | 长静音空洞 | 只剩段间器乐部分（转场），段内接缝无空洞 |
 | 响度 | 干声 −16 LUFS，成片 −14 LUFS / −1 dBTP |
+| 回译可懂度（whisper，副歌 30 s） | SVS 42.2%（见 §5）；**SVC 91.6%**（见 §6） |
 
 ---
 
@@ -126,14 +127,49 @@ python _research\jp\run_transcribe.py            # 官方流程 + whisper 歌词
 
 ---
 
-## 6. 如果要"正确的日文发音"
+## 6. SVC 路线：同一首歌，保留原唱日文发音
 
-两条路（都超出本支线范围，供决策）：
+SoulX-Singer 另发布 **SVC（歌声转换）**`model-svc.pt`（2.79 GB，`cli/inference_svc.py`）：
+输入「源人声 + F0」与「音源参考 + F0」，**吐字沿用源人声**，只替换音色。
 
-1. **SVC（音色转换）**：SoulX-Singer 另发布 `model-svc.pt`（`cli/inference_svc.py`），
-   输入「源人声 + 其 F0」和「音源 prompt + 其 F0」，**保留源人声的日文发音**，只换音色。
-   这条路吐字完全正确，代价是"继承"了原唱的唱法与瑕疵，且需要 2.8 GB 的 SVC 权重。
-2. **给模型加日文音素**：需要日文标注数据微调音素嵌入，工程量大，但根治。
+同一段副歌（148–178 s）用 whisper 回译比较假名序列：
+
+| 路线 | 回译结果（节选） | 与源人声相似度 |
+|---|---|---|
+| 源人声 | わたしのからだとこころをきずつけないつみをつぐないなさいよ… | — |
+| **SVS**（转录后重新唱） | あたしからちゃらたかくこわれつづけ… | **42.2%** |
+| **SVC**（换音色） | あたしのからだとこころをきずつけないつみをつくらいなさいよ… | **91.6%** |
+
+结论：**日文歌要"听得懂"，SVC 才是正解**；SVS 那条路的价值是"从头唱"（可以改谱面、
+改时长、改音高），但吐字只能是 ARPABET 近似。两条都在 `out/jp/` 里可以直接 A/B。
+
+工程细节（踩过的坑，都已绕过）：
+
+1. 本机 `diffsinger` 环境是 `transformers 5.18`，而官方 SVC 代码用
+   `LlamaConfig(0, 256, 1024, 1, 1)` 位置参数，5.x 直接报
+   `LlamaConfig accepts only keyword arguments`。用
+   `python -m venv --system-site-packages` 建一个 `dsh_svc` 旁路环境，
+   里面装 `transformers==4.46.3`，复用主环境的 torch 2.12+cu130 即可，不需要重装 torch。
+2. 模型里 `whisper_encoder` 会 `from_pretrained("openai/whisper-base")`，本机 HF 直连被墙：
+   用 `HF_ENDPOINT=https://hf-mirror.com` + `HF_HUB_DISABLE_IMPLICIT_TOKEN=1`
+   （本机缓存里的 HF token 已过期，镜像会拒）先 `snapshot_download('openai/whisper-base')` 落盘，
+   之后 `HF_HUB_OFFLINE=1` 跑。
+3. SVC 内部按 30 s 分段 + 交叉淡化，整首 254 s 一次跑完约 4.5 min（RTX 2070）；
+   `auto_shift` 会把 prompt 与 target 的中位 F0 对齐（本例 +5 半音），否则会出现"整体偏高/偏低"。
+
+复现：
+
+```powershell
+<旁路 venv>\Scripts\python.exe _research\jp\run_svc.py `
+  --prompt _research\jp\prompt\smoke_capped.wav `
+  --target _research\jp\transcription\vocal.wav `
+  --out    _research\jp\svc\svc_full.wav
+python _research\jp\check_svc.py     # whisper 回译对比 SVS / SVC
+python _research\jp\make_page.py     # 页面同时放 SVS 与 SVC
+```
+
+另一条根治路（供决策）：**给模型加日文音素**——需要日文标注数据微调音素嵌入，
+工程量大，但能让 SVS 直接唱准日文。
 
 ---
 
@@ -145,11 +181,11 @@ conda activate diffsinger
 pip install faster-whisper g2pM wandb pretty_midi ml_collections beartype omegaconf loralib rotary_embedding_torch
 
 # 1) 解压音源（cp932 文件名，7z/资源管理器会乱码）
-python _research\phase2-exp\unzip_cp932.py "H:\downloads\NurseRobotTypeT_caramel_2.zip" "data\voicebanks\NurseRobotTypeT_caramel_2"
+python _research\phase2-exp\unzip_cp932.py "<下载目录>\NurseRobotTypeT_caramel_2.zip" "data\voicebanks\NurseRobotTypeT_caramel_2"
 python _research\phase2-exp\jp_bank_inventory.py "data\voicebanks\NurseRobotTypeT_caramel_2\NurseRobotTypeT_caramel_act2" "_research\jp-bank"
 
 # 2) 转录（官方流程；SOULX_ROOT 指向带 pretrained_models 的仓库副本）
-$env:SOULX_ROOT="J:\SoulX-Singer-main"
+$env:SOULX_ROOT="<带 pretrained_models 的 SoulX-Singer 仓库副本>"
 python _research\jp\run_transcribe.py            # --reuse 复用分离结果
 
 # 3) 演唱（需要 svs_serve 常驻）
