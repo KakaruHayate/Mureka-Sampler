@@ -14,6 +14,7 @@
 | [phase2/research-landscape.md](phase2/research-landscape.md) | 关心后端替换/prompt 工程的人 | mureka-synth 公开信息、SoulX 论文、prompt 工程最佳实践 |
 | [phase2/voicebank-inventory.md](phase2/voicebank-inventory.md) | 处理音源的人 | 中文 CVVC 音源清单、oto 取段公式、SoulX 音素映射、音源许可 |
 | [phase2/svs-meta-format.md](phase2/svs-meta-format.md) | 生成 meta 的人 | SoulX metadata 语义、mel2note 规则、note_type、坑清单 |
+| [phase2/FLOW.md](phase2/FLOW.md) | 想一眼看懂整条链路的人 | **总流程图**（OpenUtau → 采样器 → ggml SoulX-Singer）：ASCII + Mermaid 两版，配 [`flow.svg`](phase2/flow.svg) 图形版与每步的契约表 |
 | [phase2/linguistic-verification.md](phase2/linguistic-verification.md) | 要确认"这几种语言到底行不行"的人 | **语言学验证结果**：9 项数据层检查（token/G2P/meta/往返/多音字/粤语/英语/缺口）+ 4 组模型层实验（声调、重音、粤英端到端、note_type A/B），含噪声底对照 |
 | [phase2/linguistic-info.md](phase2/linguistic-info.md) | 要改采样器信息流的人 | **语言学信息通道研究**：模型需要的音素/时长/F0 分别从 UTAU 协议的哪个字段来、缺什么、怎么补（`src-*` 反查、声调层、音符边界），以及备选通道评估 |
 | [phase2/phonemizer-audit.md](phase2/phonemizer-audit.md) | 决定支持哪些语言/音素器的人 | **音素器审计（中/英/粤/日，仅 UTAU）**：17 个音素器的 alias 形态、音源额外文件、G2P 依赖、每音段数，以及和 SoulX/mureka-synth token 集的缺口 |

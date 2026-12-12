@@ -30,6 +30,7 @@
 > - [`phonemizer-audit.md`](phonemizer-audit.md)：**音素器审计**（中/英/粤/日，仅 UTAU；17 个音素器的 alias 形态、音源额外文件、G2P 依赖、每音段数、后端 token 缺口）
 > - [`linguistic-info.md`](linguistic-info.md)：**语言学信息如何传给采样器**（时长/音素/F0/边界 的通道清单、缺口与恢复方案、备选通道评估）
 > - [`linguistic-verification.md`](linguistic-verification.md)：**语言学验证结果**（zh/yue/en 的 token 链、G2P、往返、缺口量化 + 模型敏感性实验）
+> - [`FLOW.md`](FLOW.md)：**全链路总流程图**（ASCII / Mermaid / [`flow.svg`](flow.svg)）
 
 ---
 
