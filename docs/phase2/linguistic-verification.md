@@ -18,6 +18,7 @@
 | 3 | `note_type=3` = 同音节延续；**31 处里 29 处 token 与前音完全相同**，2 处例外（`zh_wei4→zh_wei2`、`<SP>` 后的 type 3） | V3 |
 | 4 | 中文：音源 presamp 音节 **396/405** 直接可映射（2 个需换拼写 `lv→lu:`）；真缺 9 个罕见音节 | V5a |
 | 5 | 中文多音字**必须整句取调**：整句 12/12 正确，逐字单独送只有 8/12 | V5b |
+| 5b | **中文 token 复现**：官方歌词 114/115 与我们的 G2P 完全一致（唯一差异是那处转音 `为`）| V5c |
 | 6 | 粤语：官方 39 个音节 **39/39** 可由汉字→粤拼+调复现；入声 8 个 token 齐全 | V6 |
 | 7 | 英语：词表 100% 在 CMUdict（OpenUtau 内置 g2p-arpabet，133 854 词），**token 级 28/28 与官方逐字符一致**（含重音位） | V7 / V7b |
 | 8 | **超音段信息不可猜**：恒猜声调 5 → 中文 96.1% 错、粤语 92.7% 错；英文恒猜重音 0 → 73.9% 元音错 | V8 |
@@ -79,6 +80,54 @@ zh 声调分布 1:313 2:242 3:295 4:329 5:22      yue 1:352 2:273 3:294 4:221 5:
 施加变调（`一个 → yi2`、`不是 → bu2`）。为了让 token 与训练数据一致，
 `g2p_mandarin` 新增 `sandhi="citation"`（默认）：把 **一→调 1、不→调 4**；
 `sandhi="spoken"` 保留 pypinyin 的变调以供对照。
+
+### V5c 中文 token 复现（真实歌词）
+
+```
+官方歌词 114/115 与我们自己的 G2P 完全一致；唯一不同：为 zh_wei2 → 我们 zh_wei4（music 的转音处）
+```
+
+`music.json` 有 86 个音的真实歌词，这一项等于把 pypinyin 与官方 g2pM 在真实语料上对拍：
+多音字、轻声（`zh_ma5`）、`u:` 拼写都对。唯一的差异正是 V3 里那处转音——
+官方把它标成 `zh_wei2`（同字不同调），我们按本调给 `zh_wei4`，属于**转音约定**而非 G2P 错误。
+
+### 超音段信息怎么进采样器（本轮新增工具）
+
+V8 说明"猜"不可行，于是本轮把通道做出来并验证到"能用"：
+
+1. **机制**：音素器返回的 `Phoneme.expressions` → `note.phonemizerExpressions`
+   → `UPhoneme.GetExpression` → `BuildResamplerFlags` → 第 5 参 `flags`
+   （`UPart.cs:266-278`、`UPhoneme.cs:278-300`）。理论上可承载"每音素一个整数"。
+   **但** JS 音素器沙箱只能读包内文件（`JsSandbox.ReadPackageText` 拒绝绝对路径），
+   自己写音素器就读不到音源的 `presamp.ini`/`oto.ini`，也就无法做 alias 选择；
+   本版本也不加载原生 DLL 音素器 → **这条路当前走不通**。
+2. **可行路**：`.ustx` 工程文件里有 `lyric`/`position`/`duration`/`tone`（`UNote`，
+   与 `OpenUtau.Test/Core/USTx/UstxYamlTest.cs` 的序列化 fixture 一致），
+   而 OpenUtau 的 `Preferences.RecentFiles` 记录最近工程。于是：
+
+   ```
+   temp.bat（每音素 dur@tempo + 音名） ──┐
+                                         ├─► 乐句匹配 ─► lyric ─► 我们的 G2P ─► 带调/重音的 token
+   project.ustx（note 的 position/duration/tone/lyric）─┘
+   ```
+
+   新工具 `tools/ustx_tones.py` 实现这条链，并用**真实 temp.bat** 验证：
+
+   ```
+   $env:MUREKA_TEMP_BAT='_research/p0/out/temp.bat'
+   python tools\ustx_tones.py --selftest
+     [ok]  UstxYamlTest.cs 的 note fixture 可解析
+     [ok]  三个音按 position 读出
+     [ok]  temp.bat 描述的乐句能匹配到 note 0..3
+     [ok]  lyric -> token：你->zh_ni3, 好->zh_hao3, 吗->zh_ma5
+     [ok]  真实 temp.bat（3 音素，500/400/600 ms）匹配 -> zh_tian1, zh_ni3, zh_hao3
+   ```
+
+   最后一行是本轮的关键证据：**alias 只能给出 `tian/ni/hao`，声调凭空多出来的 `1/3/3`
+   是从工程歌词+我们的 G2P 拿到的**。
+
+   局限：还没有在真实 OpenUtau 会话里跑过（本机没有 OpenUtau 可执行文件与工程），
+   匹配靠"音符时长序列"对齐；真实工程里若有同拍的重复乐句需要用 position 再确认。
 
 ### V6 / V7 粤语与英语
 
@@ -157,12 +206,16 @@ E4 明细：官方（type 3）96.2% / 合并（type 2）96.6%，中位音分都�
 | `tools/verify_linguistics.py` | 新增（数据层 9 项检查，含 V7b token 级复现与 V8 缺口量化） |
 | `tools/score_to_meta.py` | `g2p_mandarin(chars, sandhi="citation")`：一→调 1、不→调 4，与官方数据一致（43 个单测全过） |
 | `_research/phase2-exp/run_lang_verify.py` | 新增（模型层 E1–E4，含噪声底对照） |
+| `tools/ustx_tones.py` | 新增：`.ustx` 工程 → 乐句匹配 → 带调/重音 token（`--selftest` 用真实 temp.bat 验证） |
+| `tools/verify_linguistics.py` | 增补 V5c（真实歌词的中文 token 复现 114/115） |
 
 ---
 
 ## 5. 仍未验证 / 下一步
 
-1. **`.ustx` 对齐**：`Preferences.RecentFiles` → 工程 → 乐句对齐，能否稳定工作未验证（P1a 一起做）。
+1. **`.ustx` 对齐**：工具与匹配算法已用真实 temp.bat 验证（§超音段信息），
+   但**还没在真实 OpenUtau 会话**里跑过（本机没有 OpenUtau 可执行文件/工程文件）；
+   真实工程里同段重复乐句需要用 `position` + tempo 再确认。
 2. **粤语声调的实际听感**：86.1% ±50c 是音高指标，入声是否清晰需要人耳；
    而且本轮用的是**中文 prompt**（跨语），换粤语音源后应重测。
 3. **日文**：`phone_set` 无 `ja_*`，且 [`jp-song-pipeline.md`](jp-song-pipeline.md) 已证明

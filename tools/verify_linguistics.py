@@ -296,6 +296,53 @@ def check_mandarin(phones, bank):
 
 
 # --------------------------------------------------------------------------- #
+# V5c Mandarin token reproduction on the official lyrics
+# --------------------------------------------------------------------------- #
+def check_mandarin_tokens(exdir):
+    """Rebuild the official zh tokens from the official text with our own G2P.
+
+    This is the real test of the Mandarin front end: `music.json` has 86 notes of
+    real lyrics, so any polyphone, sandhi or neutral-tone mistake shows up here.
+    """
+    import difflib
+    total = agree = 0
+    diffs = []
+    for name in ("zh_prompt", "zh_target", "music"):
+        path = os.path.join(exdir, name + ".json")
+        if not os.path.isfile(path):
+            continue
+        a = meta_arrays(load_json(path))
+        if not a["text"]:
+            continue
+        chars = [(i, tx) for i, (tx, ph) in enumerate(zip(a["text"], a["phoneme"]))
+                 if tx and tx != "<SP>" and len(tx) == 1 and s2m._HANZI_RE.fullmatch(tx)]
+        if not chars:
+            continue
+        idx = [i for i, _ in chars]
+        words = [tx for _, tx in chars]
+        # continuation notes repeat the previous syllable: feed the unique sequence
+        if len(words) != len(idx):
+            continue
+        got = s2m.g2p_mandarin(words)
+        marks = "^"
+        for i, tok, mine in zip(idx, words, got):
+            official = a["phoneme"][i]
+            total += 1
+            if official == mine:
+                agree += 1
+            else:
+                diffs.append({"file": name, "i": i, "char": tok,
+                              "official": official, "ours": mine})
+    report("V5c", "PASS" if not diffs else "WARN",
+           "中文 token 复现：官方歌词 %d/%d 与我们自己的 G2P 完全一致%s"
+           % (agree, total, "" if not diffs else "；%d 处不同，如 %s"
+              % (len(diffs), ", ".join("%s %s→%s/%s" % (d["char"], d["official"],
+                                                        d["ours"], d["file"]) for d in diffs[:3]))),
+           {"agree": agree, "total": total, "differences": diffs[:15]})
+    return {"agree": agree, "total": total, "differences": diffs}
+
+
+# --------------------------------------------------------------------------- #
 # V6 Cantonese producibility
 # --------------------------------------------------------------------------- #
 def check_cantonese(phones, exdir):
@@ -529,6 +576,8 @@ def main(argv=None):
         check_roundtrip(phones, args.examples)
     if on("V5"):
         check_mandarin(phones, args.bank)
+    if on("V5C"):
+        check_mandarin_tokens(args.examples)
     if on("V6"):
         check_cantonese(phones, args.examples)
     if on("V7"):
