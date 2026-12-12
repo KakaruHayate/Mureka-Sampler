@@ -1,0 +1,165 @@
+# 日文歌：官方转录 → 日文音源演唱（支线任务记录）
+
+> 输入：`Sawako碎花 - 帝国少女（Cover 初音ミク）.mp3`（254.3 s，44.1 kHz）
+> 音源：`NurseRobotTypeT_caramel_2.zip` → `NurseRobotTypeT_caramel_act2`
+> （B3 / D4 / F4 / A4 + `_EX` + `edge`，日文**连続音（CVVC）**，cp932 的 `oto.ini`）
+> 目标：用 SoulX-Singer 的官方转录流程把这首歌变成「音符 + 歌词」，再把日文音源当作
+> 参考音频，让模型用这个音源的声音把这首日文歌唱出来。
+
+这条支线**不改变**主线的 V6 方案，只是把 V6 的规则套到日文音源上，并暴露两个真实缺口。
+
+---
+
+## 1. 两个必须说清楚的缺口
+
+### 1.1 SoulX-Singer 的音素集没有日文
+
+`build/ref/phone_set.json` / `soulxsinger/utils/phoneme/phone_set.json`（2820 项）实测：
+
+| 语言前缀 | 数量 |
+|---|---|
+| `yue_`（粤语 jyutping） | 1529 |
+| `zh_`（普通话 pinyin） | 1201 |
+| `en_`（ARPAbet，带 0/1/2 重音） | 70 |
+| 特殊 token（`<SP>` `<BOW>` `<EOW>` `<SEP>` …） | 20 |
+
+**没有 `ja_`**。因此日文只能**借英语音素近似**（`tools/jp_g2p.py`）：
+
+- mora 拆解：`あ→AA1`、`い→IY1`、`う→UW1`、`え→EH1`、`お→OW1`；
+- 辅音 1:1：`k→K g→G s→S sh→SH z→Z j→JH t→T ch→CH ts→T+S d→D n→N h→HH f→F b→B p→P m→M y→Y r→R w→W`；
+- 拗音按 romaji 组合：`きゃ→K-Y-AA1`；`っ`＝复制后一 mora 的辅音；`ー`＝重复前一元音；`ん→N`；
+- 一个 mora 一个 note，token 形如 `en_K-AA1`。模型对 `en_` 前缀的 note 会按 `-` 拆成
+  多个 `en_*` 并在其间插 `<SEP>`（`soulxsinger/utils/data_processor.py` 与
+  `src/svs/conditioning.cpp:258` 同语义），所以「一个 note 多个音素」是模型原生支持的语法。
+
+代价：**发音是"外国人唱日语"的口音**，不是母语。见 §5 的实测。
+
+### 1.2 官方歌词转录只支持中/粤/英
+
+`preprocess/tools/lyric_transcription.py` 明确只接受
+`{"Mandarin", "Cantonese", "English"}`（Paraformer-zh / NeMo Parakeet）。
+日文这一环替换为 **faster-whisper large-v3**（本地 HF 缓存，`local_files_only=True`）：
+词级时间戳 → pykakasi 转假名 → `mora_split` → 每个 mora 等分该词时长。
+
+其余环节**全部沿用官方实现**：`VocalSeparator`（mel-band-roformer-karaoke + dereverb）、
+`F0Extractor`（RMVPE，50 fps / hop 480）、`VocalDetector`（VAD 分段）、
+`NoteTranscriber`（ROSVOT + RWBD）、`merge_short_segments`。
+
+---
+
+## 2. 实跑记录（`_research/jp/`，不进 git）
+
+```
+python _research\jp\run_transcribe.py            # 官方流程 + whisper 歌词
+```
+
+| 环节 | 结果 |
+|---|---|
+| 分离 + 去混响 | 29.2 s（GPU），`vocal.wav` / `acc.wav` 254.3 s @ 44.1 kHz |
+| RMVPE F0 | 12717 帧（50.0 fps），voiced 61.8% |
+| VAD | 47 段 → 合并后 **16 段** |
+| whisper 歌词 | 每段词级时间戳 → mora；`voiced_ratio < 0.30` 的段直接判静音（防幻听） |
+| ROSVOT 音符 | 16 段共 **1195 个 note**（其中 1161 个带词） |
+| 输出 | `segments.json` / `notes.json` / `meta.json` / `report.json` |
+
+标题横幅与纯器乐段被正确跳过（`vocal_9` voiced 0.03 → 整段静音）。
+`vocal_2` 出现 whisper 的典型幻听（「ご視聴ありがとうございました」），本流程未做幻听过滤，
+只保留原始结果供人工核对——这是官方 README 也强调的「必须人工校对歌词」。
+
+---
+
+## 3. 参考音频（prompt）：V6 规则搬到日文连続音
+
+`tools/build_jp_prompt.py`（新）：
+
+| 规则 | 中文 CVVC（V6） | 日文（本音源） |
+|---|---|---|
+| 句首 / 休止后 | `- {syl}` | `- {mora}`（161 个 `- X` alias） |
+| 其余 | `VC {syl}` + CV 韵母体 | `{prevVowel} {mora}`（`a か` / `i か` / `n か` …） |
+| 取段 | `[offset+preutterance, end]` + 韵母体 | `[offset, offset+|cutoff|]`，尾部裁到 `pre+220 ms` |
+| 接缝 | 下一个音的 `oto.overlap`，线性 | 同上（本音源 overlap ≈ 83 ms） |
+| 变调 | capped（≤3 半音） | 同上 |
+| 响度 | 整体 −20.7 LUFS + −2 dBTP | 同上 |
+
+本音源**没有单独 CV alias**（无 `か`），也没有 `ー` alias：`ー` 映射到前一元音的 mora
+（`a あ`），`っ` 借后一 mora 的 alias。缺 alias 记 `MISS`、无音素记 `SKIP`，都不会破坏
+`phoneme`/`duration` 的等长关系。
+
+一个 mora 的 unit 约 470 ms（含 250 ms 前一元音前缀 + 220 ms 韵母体），所以
+**prompt 长度约是 target 的 2.46 倍**（25 块合计 447 s / 181 s）。
+
+---
+
+## 4. 合成（`_research/jp/run_sing.py`）
+
+- 按 VAD 段切块，每块 ≤ 12 s（`--max-chunk-s`），**只为本块用到的采样**构造 prompt
+  （规则要求），target 用 `control=melody` + 转录得到的 50 fps F0；
+- 每块一次 `svs/v1` 请求，返回 24 kHz，按块起点放回整首歌的时间轴；
+- 最后：干声归一到 −16 LUFS；与分离出的伴奏按 0.75/−1.0 混音，整体 −14 LUFS / −1 dBTP。
+
+实测（RTX 2070，25 块 / 1194 个发声 note / 181.6 s 人声）：
+
+| 指标 | 值 |
+|---|---|
+| 墙钟 | 约 4.5 min（含 prompt 构造 0.4 s/块） |
+| 输出覆盖（源人声 voiced 帧里有能量） | **94.5%** |
+| 音高跟随（YIN vs RMVPE，±50 音分内） | **80.2%**，中位偏差 **−1 音分** |
+| 长静音空洞 | 只剩段间器乐部分（转场），段内接缝无空洞 |
+| 响度 | 干声 −16 LUFS，成片 −14 LUFS / −1 dBTP |
+
+---
+
+## 5. 已知问题（重要）
+
+1. **可懂度**：把生成干声再喂给 whisper 做回译，与源人声的假名序列比较，
+   副歌 30 s 片段相似度 **42.2%**（CER 57.8%）；整曲更低。也就是说**旋律、音色、节奏
+   都对，但日文吐字是"近似口音"**，能听出句子轮廓，逐字不准。
+   根因是 §1.1：音素集里没有日文，`en_` 近似无法表达日语的长音/拨音/促音的时长语义。
+2. **歌词本身有错字**：whisper 在歌唱上会把同音词写错（例如「盲目的都市構想」被识别成
+   「大敗的都市構想」→ 假名也跟着错）。页面保留了 ASR 原文，方便人工校对后重跑
+   （只重跑 `run_transcribe` 的歌词部分 + `run_sing`，几分钟）。
+3. **`build_prompt.decode_text` 的编码顺序**：它把 `gbk` 排在 `shift_jis` 之前，cp932 的
+   日文假名几乎都能被 gbk 解出来 → alias 变乱码。`build_jp_prompt.py` 自带
+   `decode_oto()`（utf-8 → cp932 → shift_jis → gbk）绕开；中文路径不受影响，暂不改动旧函数。
+4. **一个 note 多音素时的时长分配**是模型内部等分（`mel2note` 重复），所以 `tsu`/`kya`
+   这类两三个音素的 mora 在快歌里可能挤；后续可在 prompt 侧把 mora 拆成更细的 note。
+
+---
+
+## 6. 如果要"正确的日文发音"
+
+两条路（都超出本支线范围，供决策）：
+
+1. **SVC（音色转换）**：SoulX-Singer 另发布 `model-svc.pt`（`cli/inference_svc.py`），
+   输入「源人声 + 其 F0」和「音源 prompt + 其 F0」，**保留源人声的日文发音**，只换音色。
+   这条路吐字完全正确，代价是"继承"了原唱的唱法与瑕疵，且需要 2.8 GB 的 SVC 权重。
+2. **给模型加日文音素**：需要日文标注数据微调音素嵌入，工程量大，但根治。
+
+---
+
+## 7. 复现
+
+```powershell
+# 0) 依赖（difffsinger conda env + faster-whisper）
+conda activate diffsinger
+pip install faster-whisper g2pM wandb pretty_midi ml_collections beartype omegaconf loralib rotary_embedding_torch
+
+# 1) 解压音源（cp932 文件名，7z/资源管理器会乱码）
+python _research\phase2-exp\unzip_cp932.py "H:\downloads\NurseRobotTypeT_caramel_2.zip" "data\voicebanks\NurseRobotTypeT_caramel_2"
+python _research\phase2-exp\jp_bank_inventory.py "data\voicebanks\NurseRobotTypeT_caramel_2\NurseRobotTypeT_caramel_act2" "_research\jp-bank"
+
+# 2) 转录（官方流程；SOULX_ROOT 指向带 pretrained_models 的仓库副本）
+$env:SOULX_ROOT="J:\SoulX-Singer-main"
+python _research\jp\run_transcribe.py            # --reuse 复用分离结果
+
+# 3) 演唱（需要 svs_serve 常驻）
+build\svs\svs_serve.exe --model models\svs-f16.guq.gguf --phoneset build\ref\phone_set.json --root . --port 7701
+python _research\jp\run_sing.py --max-chunk-s 12 --mix
+
+# 4) 验收 + 页面
+python _research\jp\verify_render.py
+python _research\jp\check_ab30.py                 # whisper 回译可懂度
+python _research\jp\make_page.py                  # out/jp/index.html
+```
+
+产物（不进 git）：`_research/jp/transcription/`、`_research/jp/out/`、`out/jp/`。

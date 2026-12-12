@@ -218,13 +218,20 @@ def assemble_units(units, joins, sr):
     at the head of unit i (0 for the first unit), so the per-note durations can be
     reconstructed as (len_i - xfade_i) / sr.
     """
-    total = len(units[0]) + sum(len(u) - max(0, j) for u, j in zip(units[1:], joins))
-    out = np.zeros(max(1, total), dtype=np.float32)
+    # clamp the joins *before* sizing the buffer: the per-joint clamp depends on
+    # the running write offset, so an unclamped total made the last unit's write
+    # overflow (broadcast error) whenever a join hit the off//3 limit.
+    js = []
+    n_total = len(units[0])
+    for u, j in zip(units[1:], joins):
+        j = int(max(1, min(j, n_total // 3, len(u) // 3)))
+        js.append(j)
+        n_total += len(u) - j
+    out = np.zeros(max(1, n_total), dtype=np.float32)
     out[:len(units[0])] = units[0]
     off = len(units[0])
     xf = [0]
-    for u, j in zip(units[1:], joins):
-        j = int(max(1, min(j, off // 3, len(u) // 3)))
+    for u, j in zip(units[1:], js):
         ramp = np.linspace(0.0, 1.0, j, dtype=np.float32)
         out[off - j:off] = out[off - j:off] * (1.0 - ramp) + u[:j] * ramp
         out[off:off + len(u) - j] = u[j:]
