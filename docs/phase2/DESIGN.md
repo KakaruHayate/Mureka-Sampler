@@ -27,6 +27,7 @@
 > - [`EXPERIMENTS.md`](EXPERIMENTS.md)：参考音频策略实验与听感包
 > - [`svs-meta-format.md`](svs-meta-format.md)：SoulX metadata 语义（score→meta 转换器）
 > - [`p0-protocol.md`](p0-protocol.md)：**P0 实现说明**（外部 resampler/wavtool 原型、协议、缓存、部署、限制）
+> - [`phonemizer-audit.md`](phonemizer-audit.md)：**音素器审计**（中/英/粤/日，仅 UTAU；17 个音素器的 alias 形态、音源额外文件、G2P 依赖、每音段数、后端 token 缺口）
 
 ---
 
