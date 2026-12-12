@@ -173,6 +173,31 @@ python _research\jp\make_page.py     # 页面同时放 SVS 与 SVC
 
 ---
 
+## 6b. 验收证据（可直接复核）
+
+| 检查 | 结果 |
+|---|---|
+| 成片时长 | `song_mix.wav` / `svc_mix.wav` 均 254.33 s（= 原曲） |
+| 响度 / 真峰 | 成片 −14.0 / −1.0 dBTP；干声 −16.0 / −1.5 dBTP（BS.1770，见 `tools/loudness.py`） |
+| 音色是否真的换成音源 | 与音源 prompt 的平均 MFCC 余弦（副歌 30 s）：源人声 0.659 → **SVS 0.815 / SVC 0.804**，两条路都明显偏向音源 |
+| 旋律跟随（SVS） | 与源人声 F0 相差 ±50 音分内的帧 80.2%，中位 −1 音分 |
+| 音符覆盖（SVS） | 源人声 voiced 帧中 94.5% 有能量，段内接缝无静音空洞 |
+| 吐字可懂度 | SVS 42.2% / **SVC 91.6%**（whisper 回译假名相似度） |
+| 工具回归 | `tools/jp_align.py --selftest` 11/11；`tools/build_jp_prompt.py --selftest` 9/9 |
+| 页面 | `out/jp/index.html`，8 个音频引用全部存在，`data.json` 含 1151 note / 25 块 / 16 段 |
+
+产物清单（`out/jp/`，不进 git）：
+
+| 文件 | 说明 |
+|---|---|
+| `song_mix.wav` | **SVS 成片**：转录 → 重唱 + 原曲伴奏 |
+| `vocal_only.wav` | SVS 干声 |
+| `svc_mix.wav` | **SVC 成片**：换音色 + 原曲伴奏（吐字正确） |
+| `svc_only.wav` | SVC 干声 |
+| `source_vocal.wav` | 官方分离出的源人声（对照） |
+| `ab_source_30s.wav` / `ab_mureka_30s.wav` / `ab_svc_30s.wav` | 副歌 30 s 三方 A/B |
+| `index.html` + `data.json` | 试听页（音频、钢琴卷帘、渲染记录、ASR 歌词） |
+
 ## 7. 复现
 
 ```powershell
