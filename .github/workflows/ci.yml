@@ -135,17 +135,24 @@ jobs:
           }
 
   hygiene:
-    # Guards three things that rot silently: the MPL headers, documentation links
-    # (files move), and the absence of local absolute paths in tracked files.
+    # Guards four things that rot silently: the MPL headers, documentation links
+    # (files move), local absolute paths, and commit attribution.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # check_identity walks the history
       - name: SPDX headers
         run: python3 tools/check_spdx.py
       - name: Documentation links and encoding
         run: python3 tools/check_docs.py
       - name: No local absolute paths
         run: python3 tools/check_paths.py
+      - name: Commit identities
+        # A wrong user.email on one machine silently attributes commits to another
+        # GitHub account, which then has to be fixed by rewriting history. Catch it
+        # on the push that introduces it instead.
+        run: python3 tools/check_identity.py --rev HEAD
 
   patch-applies:
     # The vendored ggml is patched; make sure the patches still apply to the pinned
