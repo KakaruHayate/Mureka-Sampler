@@ -88,6 +88,30 @@ curl http://127.0.0.1:7701/v1/health
 与 Python 参考实现的逐阶段对拍（当前值）：`reference_mel 1.00000000`、
 `conditioning 0.99999957`、denoise mel 0.99999（32 步）。
 
+### P0 原型：怎么跑起来
+
+仓库里已经有一个**可用的外部 resampler/wavtool 原型**（不 fork OpenUtau）：
+
+| 文件 | 作用 |
+|---|---|
+| `tools/mureka_sampler.py` | 双角色采样器：13 参 = resampler，4+11 包络 = wavtool |
+| `tools/launcher/` + `tools/build_launcher.ps1` | 编译成 `mureka-resampler.exe`，把命令行原样转发给 Python |
+| `tools/utau_protocol_sim.py` | 协议回归（`--selftest`，52 项断言，需常驻推理服务） |
+
+最短路径：先起推理服务，再跑协议自检，最后把 exe 放进 OpenUtau 的 `Resamplers/`。
+完整步骤（环境变量、歌手包要求、已知限制）见
+[docs/phase2/p0-protocol.md](docs/phase2/p0-protocol.md) §9，链路全景见
+[docs/phase2/FLOW.md](docs/phase2/FLOW.md)。
+
+```powershell
+build/svs/svs_serve.exe --model models/svs-f16.guq.gguf `
+    --phoneset build/ref/phone_set.json --root . --port 7701   # 终端 1
+python tools/utau_protocol_sim.py --selftest                   # 终端 2
+```
+
+> P0 是**原型**：它是 Python 实现（依赖本机 CPython），并且采用"所有 resampler 调用到齐后
+> 才整句合成"的等锁策略，渲染线程数少于音素数时会等到超时降级。这些都在上面的文档里列为 P1 待办。
+
 ## 性能（摘要）
 
 官方 example，32 步，cfg 3，两侧 fp16：稳态 **7.92× 实时** vs PyTorch **2.03×**，
