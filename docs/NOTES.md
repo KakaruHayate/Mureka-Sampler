@@ -1097,37 +1097,74 @@ check(s.frames == 49, "build_score follows plain summation (49), not compensatio
 
 退化到补偿求和会当场失败，而不是像当时那样安静地发版。
 
-### 操作教训：提交作者身份
+### 操作教训：提交作者身份（发生过两次，第二次需要改写历史）
 
-给 `main` 打许可提交时用了 `-c user.name=Kakaru -c user.email=kakaru@users.noreply.github.com`，
-结果 GitHub 上显示成一个没有关联账号的「kakaru」。本仓库的正确身份是 git config 里的
-`KakaruHayate <kakaru.hk@hotmail.com>`（dev 上所有提交都是它）。已用
-`commit --amend --reset-author` 修正并强制推送。**以后不要覆盖 user.name/user.email**，
-直接用仓库配置。
+**事实**：仓库只属于一个 GitHub 账号 `KakaruHayate`（id 97896816）。但历史上出现过两个
+错误写法，都表现为「多了一个贡献者」：
 
-补充两条，都是后来查「Contributors 显示 2 个人」时确认的：
+| 写法 | 后果 | 出现时间 |
+|---|---|---|
+| `kakaru@users.noreply.github.com` | 这是**另一个** GitHub 账号（`kakaru`，id 21528270）的 noreply 地址，25 个提交被归给那个账号 | 2026-12-11/12 的 phase2 工作 |
+| `kakaru@users.noreply.github.com` 手写版（无数字前缀） | GitHub 无法关联到任何正确账号 | 2026-12-10 给 main 打许可提交时 |
 
-1. **GitHub 网页编辑器用的是同一账号的 numeric-noreply 形式**
-   （`97896816+KakaruHayate@users.noreply.github.com`），带数字前缀，所以它是**已关联**的。
-   历史里因此有两个作者字符串，但它们是同一个账号（id 97896816）。
-2. 仓库加了 `.mailmap` 把两个形式归一到 `KakaruHayate <kakaru.hk@hotmail.com>`，
-   这样 `git shortlog -sne --all` 会报 **54 提交 / 1 人**（`%aN`/`%aE` 也只剩一个）。
-   那个手写的非数字 noreply 也保留了一条防御性映射——它对应的提交已被 amend 掉，
-   但这样它永远不会再作为一个独立身份出现。
+第一次（2026-12-10）只影响 1 个提交，用 `commit --amend --reset-author` + force-push
+就修好了。**第二次影响 25 个已推送的提交**，只能改写历史：
 
-排查这类问题不要靠页面截图，用数据：
+```
+git filter-branch -f --env-filter \
+  'if [ "$GIT_AUTHOR_EMAIL" = kakaru@users.noreply.github.com ]; then
+     export GIT_AUTHOR_NAME=KakaruHayate; export GIT_AUTHOR_EMAIL=kakaru.hk@hotmail.com; fi' \
+  -- refs/heads/dev refs/heads/main
+```
+
+改写前后的核验（缺一不可）：
 
 ```bash
-git log --all --format='%an <%ae>' | sort -u          # 本地真实身份
-gh api "repos/<o>/<r>/commits?sha=<branch>&per_page=100"   # 每个提交解析到哪个 login
-gh api "repos/<o>/<r>/graphs/contributors-data"            # 贡献者图背后的数据（只算默认分支）
+git rev-list --count <branch>              # 提交数不变（main 83 / dev 78）
+git rev-parse "<branch>^{tree}"            # tip 的 tree 不变（ed45a92a…），即内容零差异
+git diff --stat <old> <new>                # 空
+git log <branch> --format='%ae|%ce' | grep kakaru@users   # 0 条
+git log <branch> --format='%s' | sort      # 提交标题集合不变
+```
+
+改写后 `git log --date=iso` 确认**原始提交时间保留**，只有 name/email 变了。
+
+### 正确的身份配置
+
+- 全局：`user.name = KakaruHayate`、`user.email = kakaru.hk@hotmail.com`。
+- GitHub 网页编辑器用的是 `97896816+KakaruHayate@users.noreply.github.com`，
+  **带数字 id 前缀**，这是它能关联到正确账号的原因。仓库里 4 个这样的提交是正常的，不要动。
+- `.mailmap` 把几种写法归一到规范身份，`git shortlog -sne --all` 因此只报一个人。
+
+### 排查方法（别靠页面截图）
+
+页面会缓存，`?author=` 过滤器也不直观。用数据：
+
+```bash
+git log --all --format='%an <%ae>' | sort | uniq -c        # 本地真实身份
+gh api "repos/<o>/<r>/commits?sha=<b>&per_page=100&page=N"  # 每个提交解析到哪个 login
+gh api "repos/<o>/<r>/graphs/contributors-data"             # 贡献者图背后的数据（只算默认分支）
 gh api -X GET search/commits -f q='repo:<o>/<r> author-email:<可疑邮箱>'
 ```
 
-**页面的「Contributors」是缓存**：上面的接口已经只剩 1 人时，侧边栏仍可能显示 2，
-因为缓存的失效时机不受我们控制。改 `.mailmap` / 再推一次提交有助于刷新，但不保证立即生效。
+两个坑都在这次踩过：
 
----
+1. **`scripts`/接口返回的空数组会被 PowerShell 包成 1 个元素**，
+   `@($null).Count` 是 1 不是 0 —— 会误判成"还有 1 条"。要看原始响应文本。
+2. `commits?author=<login>` 与 `graphs/contributors-data` 的**统计范围不同**
+   （后者只算默认分支），单看一个会得出相反结论。
+
+### 防复发
+
+`tools/check_identity.py` 扫描分支历史里每个提交的 author/committer 邮箱，只允许：
+
+- `kakaru.hk@hotmail.com`（规范身份）
+- `97896816+KakaruHayate@users.noreply.github.com`（网页编辑器，带 id）
+- `noreply@github.com`（网页提交的 committer，不是作者身份）
+
+并且**任何 `*@users.noreply.github.com` 都必须带数字 id**，否则直接失败。已接进 CI 的
+`hygiene` job（`actions/checkout` 用 `fetch-depth: 0` 才能看完整历史）。
+用改写前的备份分支做过反向验证：它能准确报出那 25 个提交。
 
 ## 两个真 bug（iSTFT 裁剪 + 帧数），以及它们为什么一直没被发现
 
