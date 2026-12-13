@@ -1,0 +1,145 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1700" height="1620" viewBox="0 0 1700 1620">
+<defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#546575"/></marker><marker id="arrowd" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#7c4dbe"/></marker></defs>
+<rect width="1700" height="1620" fill="#ffffff"/>
+<text x="40" y="38" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="24" font-weight="700" fill="#111">Mureka-Sampler 全链路（OpenUtau → 采样器 → ggml SoulX-Singer）</text>
+<rect x="20" y="60" width="1660" height="195" rx="14" fill="#f3f0fb" stroke="#8b6fd6" stroke-width="1.5" opacity="0.85"/>
+<text x="34" y="84" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="15" font-weight="700" fill="#8b6fd6">数据资产</text>
+<rect x="20" y="285" width="1660" height="415" rx="14" fill="#eef4fe" stroke="#3f6fd8" stroke-width="1.5" opacity="0.85"/>
+<text x="34" y="309" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="15" font-weight="700" fill="#3f6fd8">① OpenUtau 主程序（未修改）</text>
+<rect x="20" y="720" width="1660" height="570" rx="14" fill="#eefaf1" stroke="#2f9e5f" stroke-width="1.5" opacity="0.85"/>
+<text x="34" y="744" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="15" font-weight="700" fill="#2f9e5f">② 采样器 mureka_sampler.py（双角色）</text>
+<rect x="20" y="1330" width="1660" height="230" rx="14" fill="#fff4e8" stroke="#d98324" stroke-width="1.5" opacity="0.85"/>
+<text x="34" y="1354" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="15" font-weight="700" fill="#d98324">④ svs_serve（ggml + Vulkan，常驻）</text>
+<rect x="140" y="85" width="230" height="76" rx="10" ry="10" fill="#ffffff" stroke="#8b6fd6" stroke-width="2"/>
+<text x="152" y="109" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="15" font-weight="600" fill="#1b2430">工程 .ustx</text>
+<text x="152" y="131" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">note: lyric / position</text>
+<text x="152" y="149" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">duration / tone</text>
+<rect x="430" y="85" width="240" height="76" rx="10" ry="10" fill="#ffffff" stroke="#8b6fd6" stroke-width="2"/>
+<text x="442" y="109" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="15" font-weight="600" fill="#1b2430">UTAU 音源</text>
+<text x="442" y="131" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">oto.ini + presamp.ini</text>
+<text x="442" y="149" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">*.wav（B3/D#4/G#4）</text>
+<rect x="130" y="340" width="190" height="80" rx="10" ry="10" fill="#ffffff" stroke="#3f6fd8" stroke-width="2"/>
+<text x="142" y="364" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="15" font-weight="600" fill="#1b2430">A1 UPart.Validate</text>
+<text x="142" y="386" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">合并 + / +~ 延音符</text>
+<text x="142" y="404" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">→ ExtendedDuration</text>
+<rect x="350" y="340" width="215" height="80" rx="10" ry="10" fill="#ffffff" stroke="#3f6fd8" stroke-width="2"/>
+<text x="362" y="364" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="15" font-weight="600" fill="#1b2430">A2 PhonemizerRunner</text>
+<text x="362" y="386" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">Chinese CVVC 读 presamp.ini</text>
+<text x="362" y="404" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">每音：alias + 位置 + 包络</text>
+<rect x="595" y="340" width="215" height="80" rx="10" ry="10" fill="#ffffff" stroke="#3f6fd8" stroke-width="2"/>
+<text x="607" y="364" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="15" font-weight="600" fill="#1b2430">A3 ClassicRenderer</text>
+<text x="607" y="386" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">每 phone 一个 13 参调用</text>
+<text x="607" y="404" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">oto.wav → src-&lt;xxh32&gt;*.wav</text>
+<rect x="840" y="340" width="205" height="80" rx="10" ry="10" fill="#ffffff" stroke="#3f6fd8" stroke-width="2"/>
+<text x="852" y="364" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="15" font-weight="600" fill="#1b2430">A4 ExeWavtool</text>
+<text x="852" y="386" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">写 temp.bat + helper</text>
+<text x="852" y="404" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">再执行它</text>
+<rect x="130" y="540" width="200" height="80" rx="10" ry="10" fill="#f7fbff" stroke="#3f6fd8" stroke-width="2"/>
+<text x="142" y="564" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="15" font-weight="600" fill="#1b2430">A5 回到 OpenUtau</text>
+<text x="142" y="586" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">表情后处理 → 混音</text>
+<text x="142" y="604" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">→ 播放 / 导出</text>
+<rect x="130" y="790" width="150" height="80" rx="10" ry="10" fill="#ffffff" stroke="#2f9e5f" stroke-width="2"/>
+<text x="142" y="814" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="15" font-weight="600" fill="#1b2430">B0 角色识别</text>
+<text x="142" y="836" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">13 参=resampler</text>
+<text x="142" y="854" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">4+11=wavtool</text>
+<rect x="315" y="790" width="185" height="80" rx="10" ry="10" fill="#ffffff" stroke="#2f9e5f" stroke-width="2"/>
+<text x="327" y="814" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="15" font-weight="600" fill="#1b2430">B1 解析 13 参</text>
+<text x="327" y="836" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">+ 找 temp.bat</text>
+<text x="327" y="854" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">批次指纹 FNV-1a</text>
+<rect x="535" y="790" width="185" height="80" rx="10" ry="10" fill="#ffffff" stroke="#2f9e5f" stroke-width="2"/>
+<text x="547" y="814" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="15" font-weight="600" fill="#1b2430">B2 累积到 state</text>
+<text x="547" y="836" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">每音一条</text>
+<text x="547" y="854" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">等到齐 / 超时降级</text>
+<rect x="755" y="790" width="200" height="80" rx="10" ry="10" fill="#ffffff" stroke="#2f9e5f" stroke-width="2"/>
+<text x="767" y="814" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="15" font-weight="600" fill="#1b2430">B3 反查 alias</text>
+<text x="767" y="836" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">src-xxh32 → oto 候选</text>
+<text x="767" y="854" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">offset 打分 → 音节</text>
+<rect x="990" y="790" width="205" height="80" rx="10" ry="10" fill="#ffffff" stroke="#2f9e5f" stroke-width="2"/>
+<text x="1002" y="814" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="15" font-weight="600" fill="#1b2430">B4 组 note</text>
+<text x="1002" y="836" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">CV 起新音</text>
+<text x="1002" y="854" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">VC/VV/R 并入前音</text>
+<rect x="1230" y="790" width="200" height="80" rx="10" ry="10" fill="#f2fdf6" stroke="#1f7a45" stroke-width="2" stroke-dasharray="6 4"/>
+<text x="1242" y="814" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="15" font-weight="600" fill="#1b2430">B5 音节 → token</text>
+<text x="1242" y="836" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">zh_&lt;拼音&gt;&lt;声调&gt;</text>
+<text x="1242" y="854" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">声调走 .ustx 旁路</text>
+<rect x="320" y="940" width="260" height="120" rx="10" ry="10" fill="#ffffff" stroke="#2f9e5f" stroke-width="2"/>
+<text x="332" y="964" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="15" font-weight="600" fill="#1b2430">B6 参考音频 prompt（V6）</text>
+<text x="332" y="986" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">presamp 规则选采样</text>
+<text x="332" y="1004" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">VC+CV 拼单元</text>
+<text x="332" y="1022" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">oto.overlap 线性接缝</text>
+<text x="332" y="1040" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">capped 变调 + −20.7 LUFS</text>
+<rect x="700" y="940" width="250" height="120" rx="10" ry="10" fill="#ffffff" stroke="#2f9e5f" stroke-width="2"/>
+<text x="712" y="964" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="15" font-weight="600" fill="#1b2430">B7 target meta</text>
+<text x="712" y="986" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">score_to_meta(melody)</text>
+<text x="712" y="1004" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">token / dur / pitch / type</text>
+<text x="712" y="1022" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">pitchbend → f0 @50 fps</text>
+<rect x="130" y="1120" width="230" height="90" rx="10" ry="10" fill="#f2fdf6" stroke="#1f7a45" stroke-width="2" stroke-dasharray="6 4"/>
+<text x="142" y="1144" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="15" font-weight="600" fill="#1b2430">B10 wavtool 角色</text>
+<text x="142" y="1166" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">4+11 包络 token（线性）</text>
+<text x="142" y="1184" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">start = cursor − overlap</text>
+<text x="142" y="1202" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">追加写 %output%</text>
+<rect x="560" y="1120" width="200" height="90" rx="10" ry="10" fill="#ffffff" stroke="#2f9e5f" stroke-width="2"/>
+<text x="572" y="1144" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="15" font-weight="600" fill="#1b2430">B8 POST /v1/synthesize</text>
+<text x="572" y="1166" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">svs/v1，整句一次</text>
+<text x="572" y="1184" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">prompt + target</text>
+<rect x="1340" y="1120" width="200" height="90" rx="10" ry="10" fill="#ffffff" stroke="#2f9e5f" stroke-width="2"/>
+<text x="1352" y="1144" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="15" font-weight="600" fill="#1b2430">B9 24k→44.1k + 切片</text>
+<text x="1352" y="1166" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">按 stp / 包络切 res-*.wav</text>
+<text x="1352" y="1184" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">内容寻址缓存</text>
+<rect x="580" y="1380" width="175" height="90" rx="10" ry="10" fill="#ffffff" stroke="#d98324" stroke-width="2"/>
+<text x="592" y="1404" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="15" font-weight="600" fill="#1b2430">D1 加载 gguf</text>
+<text x="592" y="1426" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">svs-f16.guq.gguf</text>
+<text x="592" y="1444" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">Vulkan0（521 张量）</text>
+<rect x="777" y="1380" width="175" height="90" rx="10" ry="10" fill="#ffffff" stroke="#d98324" stroke-width="2"/>
+<text x="789" y="1404" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="15" font-weight="600" fill="#1b2430">D2 prompt 条件</text>
+<text x="789" y="1426" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">mel 前缀 + f0</text>
+<text x="789" y="1444" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">截 prompt_frames*480</text>
+<rect x="974" y="1380" width="175" height="90" rx="10" ry="10" fill="#ffffff" stroke="#d98324" stroke-width="2"/>
+<text x="986" y="1404" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="15" font-weight="600" fill="#1b2430">D3 target 条件</text>
+<text x="986" y="1426" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">token / pitch / type</text>
+<text x="986" y="1444" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">mel2note + f0</text>
+<rect x="1171" y="1380" width="175" height="90" rx="10" ry="10" fill="#ffffff" stroke="#d98324" stroke-width="2"/>
+<text x="1183" y="1404" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="15" font-weight="600" fill="#1b2430">D4 扩散去噪</text>
+<text x="1183" y="1426" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">32 步 + CFG 3.0</text>
+<rect x="1368" y="1380" width="175" height="90" rx="10" ry="10" fill="#ffffff" stroke="#d98324" stroke-width="2"/>
+<text x="1380" y="1404" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="15" font-weight="600" fill="#1b2430">D5 声码器</text>
+<text x="1380" y="1426" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">→ 24 kHz wav</text>
+<text x="1380" y="1444" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#41505f">缓存 + 写 output</text>
+<path d="M 266.5 161.0 L 266.8 340.0" fill="none" stroke="#546575" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M 550.0 161.0 L 550.0 340.0" fill="none" stroke="#546575" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="565.4" y="286.0" width="169.2" height="19" rx="4" fill="#ffffff" opacity="0.95"/><text x="650.0" y="300.0" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#546575" text-anchor="middle">oto / presamp</text>
+<path d="M 320.0 380.0 L 350.0 380.0" fill="none" stroke="#546575" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M 565.0 380.0 L 595.0 380.0" fill="none" stroke="#546575" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M 810.0 380.0 L 840.0 380.0" fill="none" stroke="#546575" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M 942.5 420.0 L 942.5 772.0 L 175.0 772.0 L 175.0 790.0" fill="none" stroke="#546575" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="547.6" y="746.0" width="144.8" height="19" rx="4" fill="#ffffff" opacity="0.95"/><text x="620.0" y="760.0" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#546575" text-anchor="middle">执行 temp.bat</text>
+<path d="M 280.0 830.0 L 315.0 830.0" fill="none" stroke="#546575" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M 500.0 830.0 L 535.0 830.0" fill="none" stroke="#546575" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M 720.0 830.0 L 755.0 830.0" fill="none" stroke="#546575" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M 955.0 830.0 L 990.0 830.0" fill="none" stroke="#546575" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M 1195.0 830.0 L 1230.0 830.0" fill="none" stroke="#546575" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M 1330.0 870.0 L 1330.0 905.0 L 860.0 905.0" fill="none" stroke="#546575" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="860" cy="905" r="4.5" fill="#2f9e5f"/>
+<rect x="814.2" y="876.0" width="181.5" height="19" rx="4" fill="#ffffff" opacity="0.95"/><text x="905.0" y="890.0" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#2f9e5f" text-anchor="middle">两条产物（同一批 note）</text>
+<path d="M 860.0 905.0 L 450.0 905.0 L 450.0 940.0" fill="none" stroke="#546575" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M 860.0 905.0 L 860.0 905.0 L 860.0 940.0" fill="none" stroke="#546575" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M 502.0 1060.0 L 502.0 1090.0 L 600.0 1090.0 L 600.0 1120.0" fill="none" stroke="#546575" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M 812.5 1060.0 L 812.5 1090.0 L 710.0 1090.0 L 710.0 1120.0" fill="none" stroke="#546575" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M 660.0 1210.0 L 660.0 1380.0" fill="none" stroke="#546575" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="721.9" y="1318.0" width="316.2" height="19" rx="4" fill="#ffffff" opacity="0.95"/><text x="880.0" y="1332.0" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#546575" text-anchor="middle">POST /v1/synthesize（整句一次）</text>
+<path d="M 755.0 1425.0 L 777.0 1425.0" fill="none" stroke="#546575" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M 952.0 1425.0 L 974.0 1425.0" fill="none" stroke="#546575" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M 1149.0 1425.0 L 1171.0 1425.0" fill="none" stroke="#546575" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M 1346.0 1425.0 L 1368.0 1425.0" fill="none" stroke="#546575" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M 1439.8 1380.0 L 1440.0 1210.0" fill="none" stroke="#546575" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="1503.8" y="1286.0" width="132.5" height="19" rx="4" fill="#ffffff" opacity="0.95"/><text x="1570.0" y="1300.0" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#546575" text-anchor="middle">24 kHz wav</text>
+<path d="M 1380.0 1210.0 L 1380.0 1247.0 L 245.0 1247.0 L 245.0 1210.0" fill="none" stroke="#546575" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="665.1" y="1221.0" width="389.8" height="19" rx="4" fill="#ffffff" opacity="0.95"/><text x="860.0" y="1235.0" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#546575" text-anchor="middle">每个 resampler 取回自己那一片（res-*.wav）</text>
+<path d="M 175.0 870.0 L 176.0 1120.0" fill="none" stroke="#546575" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="29.8" y="986.0" width="132.5" height="19" rx="4" fill="#ffffff" opacity="0.95"/><text x="96.0" y="1000.0" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#546575" text-anchor="middle">wavtool 角色</text>
+<path d="M 245.0 1120.0 L 245.0 620.0" fill="none" stroke="#546575" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="348.2" y="1091.0" width="83.5" height="19" rx="4" fill="#ffffff" opacity="0.95"/><text x="390.0" y="1105.0" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#546575" text-anchor="middle">整句 wav</text>
+<path d="M 370.0 119.2 L 1480.0 119.2 L 1480.0 830.0 L 1430.0 830.0" fill="none" stroke="#7c4dbe" stroke-width="2" stroke-linejoin="round" stroke-dasharray="7 5" marker-end="url(#arrowd)"/>
+<rect x="748.0" y="94.0" width="304.0" height="19" rx="4" fill="#ffffff" opacity="0.95"/><text x="900.0" y="108.0" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="12.5" fill="#7c4dbe" text-anchor="middle">声调 / 重音旁路：工程歌词 → 我们的 G2P</text>
+<text x="34" y="1596" font-family="'Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif" font-size="13" fill="#546575">实线＝协议内信息（13 参 + temp.bat + src-&lt;xxh32&gt; 命名）；紫色虚线＝协议外旁路（工具补的歌词/声调）。帧数不变量：frames = int(Σdur × 24000 / 480)，样本数 = frames × 480。</text>
+</svg>

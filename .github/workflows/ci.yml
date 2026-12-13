@@ -1,0 +1,172 @@
+# SPDX-License-Identifier: MPL-2.0
+# Copyright (c) 2026 Kakaru
+# This Source Code Form is subject to the terms of the Mozilla Public License,
+# v. 2.0. If a copy of the MPL was not distributed with this file, You can
+# obtain one at https://mozilla.org/MPL/2.0/.
+#
+# Build + contract CI.
+#
+# Scope is deliberately what a clean machine can actually verify: the code compiles
+# against the pinned ggml, the ggml patches apply, and the contract self-test passes.
+# It does NOT run inference -- the model is 1.4 GB, is not in the repository, and the
+# runners have no GPU, so a synthesis test would prove nothing. Synthesis parity stays
+# a local, documented procedure (docs/NOTES.md).
+#
+# Two build jobs on purpose:
+#   build-linux   Vulkan OFF. Fast, no SDK, no GPU, and the only job that is a hard
+#                 gate. Also the only place the code is compiled by GCC/Clang, which
+#                 matters because development so far happened on Windows only.
+#   build-windows Vulkan ON. Verifies the shipping configuration really compiles and
+#                 that the Vulkan SDK + shader toolchain are wired up.
+#
+# Notes on robustness, learned the hard way:
+#   * Use the default MSVC generator, not Ninja+cl. On windows-latest `cl` is not on
+#     PATH outside a developer prompt, so `-G Ninja -DCMAKE_CXX_COMPILER=cl` fails at
+#     configure time.
+#   * No bash heredocs. Those steps run under pwsh, where `python - <<EOF` is not valid;
+#     checks that need code live in tests/*.py so they also run locally.
+#   * `git -C dir apply` resolves relative patch paths inside `dir`, so the patch dry-run
+#     passes absolute paths.
+#   * Tool paths are located with Get-ChildItem -Recurse, so the jobs work for both
+#     single-config (Ninja: build/ci) and multi-config (MSVC: build/ci/Release) layouts.
+name: ci
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Apply ggml patches
+        run: python3 tools/apply_ggml_patches.py
+
+      - name: Configure (Vulkan off)
+        run: cmake -S . -B build/ci -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=OFF
+
+      - name: Build
+        run: cmake --build build/ci -j 4
+
+      - name: Contract self-test (no weights, no GPU)
+        run: ./build/ci/svs_selftest
+
+      - name: C ABI smoke (dlopen the shared library)
+        run: python3 tests/abi_smoke.py --lib build/ci/libsvs_capi.so
+
+      - name: Tools answer --help without a model
+        run: |
+          set -eu
+          ./build/ci/svs_cli --help > /dev/null
+          ./build/ci/svs_serve --help > /dev/null
+          echo "both tools answered --help"
+
+      - name: ctest
+        working-directory: build/ci
+        run: ctest --output-on-failure
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Vulkan SDK
+        uses: jakoch/install-vulkan-sdk-action@v1
+        with:
+          cache: true
+
+      - name: Apply ggml patches
+        shell: pwsh
+        run: |
+          python tools/apply_ggml_patches.py
+          # The rope patch is a ~4.7x kernel speedup and CMake only warns when it is
+          # missing, so assert it actually landed.
+          $rope = "third_party/ggml/src/ggml-vulkan/vulkan-shaders/rope_head.glsl"
+          if (-not (Select-String -Path $rope -Pattern "local_size_x = 32" -Quiet)) {
+            throw "rope patch not applied"
+          }
+          Write-Host "rope patch verified"
+
+      - name: Configure (Vulkan on, default MSVC generator)
+        shell: pwsh
+        run: |
+          cmake -S . -B build/ci
+          if ($LASTEXITCODE -ne 0) { throw "configure failed" }
+
+      - name: Build
+        shell: pwsh
+        run: |
+          cmake --build build/ci --config Release -j 4
+          if ($LASTEXITCODE -ne 0) { throw "build failed" }
+
+      - name: Contract self-test
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Path build/ci -Recurse -Filter svs_selftest.exe | Select-Object -First 1
+          if (-not $exe) { throw "svs_selftest.exe not built" }
+          & $exe.FullName
+          if ($LASTEXITCODE -ne 0) { throw "selftest failed" }
+
+      - name: C ABI smoke
+        shell: pwsh
+        run: |
+          $lib = Get-ChildItem -Path build/ci -Recurse -Filter svs_capi.dll | Select-Object -First 1
+          if (-not $lib) { throw "svs_capi.dll not built" }
+          python tests/abi_smoke.py --lib $lib.FullName
+          if ($LASTEXITCODE -ne 0) { throw "abi smoke failed" }
+
+      - name: Tools answer --help without a model
+        shell: pwsh
+        run: |
+          foreach ($name in @("svs_cli", "svs_serve")) {
+            $exe = Get-ChildItem -Path build/ci -Recurse -Filter "$name.exe" | Select-Object -First 1
+            if (-not $exe) { throw "$name.exe not built" }
+            & $exe.FullName --help | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "$name --help exited $LASTEXITCODE" }
+            Write-Host "$name --help ok"
+          }
+
+  hygiene:
+    # Guards three things that rot silently: the MPL headers, documentation links
+    # (files move), and the absence of local absolute paths in tracked files.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: SPDX headers
+        run: python3 tools/check_spdx.py
+      - name: Documentation links and encoding
+        run: python3 tools/check_docs.py
+      - name: No local absolute paths
+        run: python3 tools/check_paths.py
+
+  patch-applies:
+    # The vendored ggml is patched; make sure the patches still apply to the pinned
+    # submodule revision, so a submodule bump cannot silently drop them.
+    #
+    # Patches are applied in order and then re-checked, not dry-run one by one: later
+    # patches are written against the state left by earlier ones, so an independent
+    # `git apply --check` on a pristine tree reports a false conflict.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Apply and verify patches
+        run: |
+          set -eu
+          python3 tools/apply_ggml_patches.py
+          python3 tools/apply_ggml_patches.py --check
+          # Explicit markers: a silent no-op must not pass.
+          grep -q "local_size_x = 32" \
+            third_party/ggml/src/ggml-vulkan/vulkan-shaders/rope_head.glsl
+          grep -q "GGML_VK_FORCE_MATMUL_SIZE" \
+            third_party/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+          echo "patches applied and verified"
