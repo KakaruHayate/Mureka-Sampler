@@ -2285,3 +2285,53 @@ Turing 上的具体行为（怀疑 `coopMatLoadTensorNV` 的 tile 尾部处理�
 ### 3. `--explicit-attn` 与缓存模式不兼容（显存）
 显式 attention 单图 arena 2.1 GB，缓存模式要两张图，8 GB 卡上会 OOM。
 
+---
+
+## score / melody 的 control 语义（2026-12-23 修正）
+
+**上游语义**（上游仓库 `soulxsinger/models/soulxsinger.py:121-153`）：
+两种 control 只喂**一条**音高通道，另一条置零。
+
+| control | 音高输入 | 被置零的通道 |
+|---|---|---|
+| `score` | `note_pitch`（离散） | `f0` —— `gt_f0 = pt_f0 = None` → 第 150-151 行 fallback 成 zeros |
+| `melody` | `f0`（连续） | `note_pitch` —— `gt_note_pitch = pt_note_pitch = None` → zeros |
+
+另外 `--shift` 的语义（第 171-176 行）：`score` 模式对**拼接后的** `note_pitch` 整体
+`+f0_shift`（prompt 和 target **一起**）；`melody` 模式只对 target 的 f0 平移
+（`f0_shift * 5` bins），prompt 的 f0 不动。
+
+**我们原来的问题**：`Conditioner::run` 只在 melody 时把 `note_pitch` 置零，
+**score 模式却仍把 meta 里的 f0 编码进 `f0_encoder`**（还按 `--shift*5` 平移）。
+所以「带 f0 的 meta + score」实际上是两个音高通道互相打架；`tools/ref_svs.py`
+也一样（`len 486-496` 不分 control 都用 f0），两份实现共享了这个 bug，对拍看不出来。
+另一会话在 `docs/phase2/svs-meta-format.md` §3 里已经把它记成差异，当时列为 P2 待定。
+`score_to_meta.py` 默认 score 不写 f0，正是绕开它的 workaround。
+
+**修复**（三处，对齐上游）：
+
+- `src/svs/conditioner.cpp` `run()`：score 模式（`!melody`）`f0_bins` 全 0，只有 melody
+  模式才把 `score.f0` 编码并做 `pitch_shift*5`。`score.f0` 的**长度**仍由 `build_score`
+  用来截断帧数（上游 `data_processor.process()` 也如此，与 control 无关）。
+- `src/svs/main.cpp` / `pipeline.cpp`：score 模式把 `shift` 同时传给 prompt 的
+  `Conditioner::run`（之前 prompt 固定传 0）；melody 模式 prompt 仍传 0（它的 f0 不平移）。
+- `tools/ref_svs.py`：score 模式 `pt_f0/gt_f0 = zeros_like(mel2note)`，melody 才用
+  `prompt["f0"]/target["f0"]`。
+
+**验证**（`--no-coopmat2`，4 步，同一噪声，ref2_new 321+2547 帧）：
+
+| 对照 | 结果 |
+|---|---|
+| score + meta 里真实 f0  vs  score + f0 全零（等长） | mel **逐位相同**，`max|diff|=0`，n=326016 |
+| score + 真实 f0  vs  melody + 真实 f0 | 明显不同（cos 0.8266，max|diff|=3.41） |
+| 修后 C++ conditioning vs 修后 `ref_svs` | **cos 0.99999912**，max_abs 1.2e-2 |
+| 修后 C++ conditioning vs **旧** dump | cos 0.62298；旧 C++ vs 旧 ref 仍 0.99999685 |
+
+selftest 41/41，`tests/abi_smoke.py` PASS。
+
+**影响**：带 f0 的 meta + `--control score` 的输出**变了**（本来就该变——之前不是
+faithful 语义）。修前生成的 score 模式参考 dump（`build/ref2_new` 的
+`conditioning.npy` / `vel_*.npy` / `waveform.npy`）已失效，要用新 `ref_svs.py`
+重生成；melody 模式不变。`score_to_meta.py` 的警告文案也改了（score 模式忽略 f0）。
+`--shift != 0` 的 score 模式结果同样会变（prompt 的 note_pitch 现在也平移）。
+

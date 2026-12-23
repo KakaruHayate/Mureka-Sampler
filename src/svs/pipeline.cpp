@@ -115,7 +115,9 @@ SynthResult Pipeline::synthesize(const std::string & prompt_wav,
     cond.backend = backend_;
     cond.model = model_.get();
     const bool melody = params.control == "melody";
-    auto pc = cond.run(ps, 0, melody);
+    // Score mode shifts both segments' note_pitch (upstream soulxsinger.py:175-176);
+    // melody mode shifts only the target f0.
+    auto pc = cond.run(ps, melody ? 0 : params.shift, melody);
     auto tc = cond.run(ts, params.shift, melody);
     pc.insert(pc.end(), tc.begin(), tc.end());
     res.t_conditioning_ms = ms_since(t_ph);

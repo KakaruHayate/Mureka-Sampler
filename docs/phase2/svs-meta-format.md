@@ -199,7 +199,9 @@ f0        = f0[:min_frame]        # 若 meta 没写 f0，运行时补 0
 - f0 **比 mel2note 长**（官方数据常见，f0 来自整段音频）→ 截断，安全。
 - f0 **比 mel2note 短** → **帧数被缩短**，target 会变短、与预期时长不符。这是
   phase 2 最容易踩的坑：meta 里没有 f0 时反而安全（补 0，帧数不变）。
-- `control=score` 时官方 Python 会把 f0 置零；C++ 不会（见 §3）。
+- `control=score` 时官方 Python 把 f0 通道置零；**C++ 自 2026-12-23 起也置零**（见 §3）。
+  score 模式音高只来自 `note_pitch`，f0 的**值**被忽略；f0 的**长度**仍按上面的规则
+  截断帧数（与 control 无关，上游 `data_processor.process()` 也如此）。
 - 本工具默认**不写 f0**（score 模式），`--control melody` 时按 50 fps 生成与
   `mel2note` **等长**的 f0，从根上避免短 f0 问题。
 
@@ -258,13 +260,14 @@ transcription 的噪声，不是规则。本工具为了 round-trip，允许「�
 ## 3. C++ 实现 vs Python 参考：差异与影响
 
 总体结论：**note 层（merge_phoneme / preprocess / mel2note / f0 截断）C++ 与官方
-Python 逐行等价**，本仓库测试已用官方 `DataProcessor` 对拍；差异集中在「谁消费 f0」
-和「多段文件」，另外有两个实现细节值得知道。
+Python 逐行等价**，本仓库测试已用官方 `DataProcessor` 对拍。曾经最大的差异
+「score 模式仍消费 f0」已于 2026-12-23 修复（下表 1/2/10）；现在剩下的差异是
+「多段文件」等实现细节。
 
 | # | 项目 | 官方 Python | 本仓库 C++ | 影响 / 建议 |
 |---|---|---|---|---|
-| 1 | `control=score` 时的 f0 | `soulxsinger.py:121-153` 把 gt/pt f0 置零，只用 `note_pitch` | `conditioner.cpp:161-181` 仍把 meta 里的 f0 编码进 `f0_encoder`（并按 `--shift*5` bin 平移） | **最重要差异**：同一份带 f0 的 target meta，score 模式下 C++ 比官方多一路音高信息。本工具在 score 模式默认**不写 f0**（等价于官方零 f0）。做官方对拍时要么去掉 f0，要么用 melody |
-| 2 | 项目内 torch 参考 `tools/ref_svs.py` | 不适用 | 它**不清零** f0（`ref_svs.py:486-496`），即对齐 C++ 而非官方 `soulxsinger.py` | conditioning 对拍看到的是「C++ vs ref_svs」；不要据此认为 C++ 与官方 score 模式完全一致 |
+| 1 | `control=score` 时的 f0 | `soulxsinger.py:121-153` 把 gt/pt f0 置零，只用 `note_pitch` | **已修（2026-12-23）**：`conditioner.cpp` 在 score 模式把 f0 bin 全部置 0，melody 模式才用 f0 | 修复前「带 f0 的 meta + score」是两个音高通道互相打架（EXPERIMENTS 里 68% 那行）。修复后 f0 的**值**被忽略，**长度**仍参与帧数截断 |
+| 2 | 项目内 torch 参考 `tools/ref_svs.py` | 不适用 | 已与官方对齐：`control=score` 时 f0 置零，`melody` 时用 f0 且 `note_pitch` 置零 | conditioning 对拍：修复后 C++ vs 新 ref **cos 0.99999912**；新代码 vs 旧 dump（带 f0）cos 0.623。**修复前生成的 conditioning/vel/waveform 参考 dump 已失效，需用新 `ref_svs.py` 重生成** |
 | 3 | 总帧数的浮点求和 | 参考环境 Python 3.10：朴素累加 | 显式朴素累加（`conditioning.cpp:230-237`） | 一致。但 CPython ≥3.12 的 `sum()` 是补偿求和，会差 1 帧；写工具/复刻时禁用 `sum()` |
 | 4 | 多段 meta | 官方 CLI 遍历所有 target 段并拼接到长音频 | `svs_cli`/`svs_serve` 只用第一段（`.front()`） | 多段文件在 C++ 里只有第一段生效；本工具固定输出单段 |
 | 5 | 越界保护 | `data_processor.py:110-123` 在极端重叠时 `i` 可能走到 `len(mel2note)`，随后 `mel2note[i]` 会 IndexError（或负下标写最后一帧） | 循环里 `if (i >= total) break;`，防御性退出 | 只影响病态输入（音符起点被挤满）；正常递增时间轴无差异 |
@@ -272,7 +275,7 @@ Python 逐行等价**，本仓库测试已用官方 `DataProcessor` 对拍；差
 | 7 | 未知 phoneme | `phone2idx[x]` 抛 KeyError | `svs: unknown phoneme 'x'` | C++ 报错带 token 名；本工具在生成阶段就用 phoneset 校验并给最近候选 |
 | 8 | JSON 读取 | 标准 `json.load`，数组/对象都行 | 手写扫描器：只认 `"key": <string>`、只取每个 `{}` 段，f0 必须是字符串 | meta 必须写标准 JSON、向量字段必须是字符串；本工具输出满足 |
 | 9 | `text/language/index/time` | `DataProcessor` 不消费（time 只被官方 CLI 用于拼接输出） | 不消费（`time` 仅被解析但不使用） | 这些字段可留空/省略；`svs_cli` 不需要 target 对应音频 |
-| 10 | `--shift` | score 模式只平移 `note_pitch`（clamp 0..255）；melody 模式只平移 f0（5 bins/半音） | score 模式平移 note_pitch **且**平移 f0；melody 模式平移 f0 | 还是差异 1 的延伸：score 模式别带 f0 就完全一致 |
+| 10 | `--shift` | score 模式平移 `note_pitch`（prompt 和 target **一起**，clamp 0..255）；melody 模式只平移 target 的 f0（5 bins/半音，prompt 不动） | **已对齐（2026-12-23）**：score 模式下 prompt 与 target 都 `+shift`；melody 只 target 的 f0 `+shift*5` | 修复前 C++ 的 prompt `note_pitch` 不随 `--shift` 平移（而 ref_svs.py 是平移的）；只影响 `--shift != 0` |
 
 C++ 侧报错文本示例（可直接据此排查 meta）：
 

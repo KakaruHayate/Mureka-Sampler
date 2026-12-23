@@ -161,6 +161,14 @@ void Conditioner::build(int64_t n_notes, int64_t n_frames) {
 std::vector<float> Conditioner::run(const Score & score, int pitch_shift, bool melody) {
     build(static_cast<int64_t>(score.phonemes.size()), score.frames);
 
+    // Exactly ONE pitch channel is live, mirroring soulxsinger.py:121-153:
+    //   melody -> f0 is the pitch input;  note_pitch is set to None (zeros)
+    //   score  -> note_pitch is the pitch input; f0 is set to None, i.e. zeros
+    // Previously score mode fed BOTH channels (meta f0 still went into f0_encoder),
+    // so a score meta that carried f0 mixed two pitch signals and was not the
+    // reference behaviour. The f0 *values* are ignored in score mode, but the f0
+    // *length* still truncates the frame count in build_score() -- upstream
+    // data_processor.process() does that regardless of control.
     std::vector<int32_t> pitch = score.pitches;
     if (melody) {
         std::fill(pitch.begin(), pitch.end(), 0);
@@ -173,9 +181,11 @@ std::vector<float> Conditioner::run(const Score & score, int pitch_shift, bool m
     ggml_backend_tensor_set(in_type,   score.types.data(),   0, score.types.size() * sizeof(int32_t));
     ggml_backend_tensor_set(in_frames, score.mel2note.data(), 0, score.mel2note.size() * sizeof(int32_t));
 
-    std::vector<int32_t> f0_bins(static_cast<size_t>(score.frames));
-    for (int64_t i = 0; i < score.frames; ++i)
-        f0_bins[static_cast<size_t>(i)] = f0_to_coarse(score.f0[static_cast<size_t>(i)], pitch_shift * 5);
+    std::vector<int32_t> f0_bins(static_cast<size_t>(score.frames), 0);
+    if (melody) {
+        for (int64_t i = 0; i < score.frames; ++i)
+            f0_bins[static_cast<size_t>(i)] = f0_to_coarse(score.f0[static_cast<size_t>(i)], pitch_shift * 5);
+    }
     ggml_backend_tensor_set(in_f0, f0_bins.data(), 0, f0_bins.size() * sizeof(int32_t));
 
     if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS)

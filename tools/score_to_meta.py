@@ -36,10 +36,12 @@ Output: the official metadata JSON, a list with exactly one segment::
       "duration": "0.50 0.25 ...", "text": "...", "phoneme": "...",
       "note_pitch": "...", "note_type": "...", "f0": "..."}]
 
-``f0`` is optional; with ``--control score`` (default) it is omitted, which is
-what the official Python reference effectively does (it zeroes f0 in score
-mode).  With ``--control melody`` f0 is synthesised from the note pitches at
-50 fps (24000 / 480) so the melody-conditioned model has a pitch curve.
+``f0`` is optional; with ``--control score`` (default) it is omitted.  In score
+mode the runtime ignores f0 entirely -- both the official Python reference and
+this project's C++ runtime zero the f0 channel and take pitch from
+``note_pitch`` only (soulxsinger.py:121-153).  With ``--control melody`` f0 is
+synthesised from the note pitches at 50 fps (24000 / 480) so the
+melody-conditioned model has a pitch curve.
 
 Pure standard library.  Chinese lyric -> pinyin uses ``pypinyin`` *if* it is
 installed (it is a soft, lazy dependency; explicit ``pinyin``/``phone`` always
@@ -911,8 +913,9 @@ def build_meta(
             _warn("all pitches are 0/rest: generated f0 is silent (melody mode will be unvoiced)")
         if control == "score":
             _warn(
-                "control=score keeps f0 in the C++ runtime, but the official Python "
-                "reference zeroes f0 in score mode; send f0 only if you intend that"
+                "control=score ignores f0: both the runtime and the official Python "
+                "reference zero the f0 channel in score mode; use --control melody "
+                "if you want the f0 curve to drive the pitch"
             )
 
     # ---- 8. assemble the segment ----------------------------------------

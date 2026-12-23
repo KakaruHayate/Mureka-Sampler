@@ -318,8 +318,11 @@ int main(int argc, char ** argv) {
         if (!ref_dir.empty() && has_flag(argc, argv, "--dump-block0"))
             cond.dbg_path = ref_dir + "/cpp_block0.bin";
         const auto t_cond = std::chrono::steady_clock::now();
-        auto pc = cond.run(ps, 0, control == "melody");
-        auto tc = cond.run(ts, shift, control == "melody");
+        const bool melody = control == "melody";
+        // Upstream shifts note_pitch for BOTH segments in score mode
+        // (soulxsinger.py:175-176); in melody mode only the target f0 is shifted.
+        auto pc = cond.run(ps, melody ? 0 : shift, melody);
+        auto tc = cond.run(ts, shift, melody);
         pc.insert(pc.end(), tc.begin(), tc.end());
         std::printf("[svs] conditioning: %.1f ms\n",
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cond).count());
@@ -510,7 +513,6 @@ int main(int argc, char ** argv) {
         return 1;
     }
 }
-
 
 
 

@@ -86,14 +86,19 @@
 - 结论：**采样器的正确输入面是 pitch 曲线（F0），不是 MIDI 音符**。这与 UTAU 的
   pitchbend/vibrato 机制天然一致，也是用户一开始的判断。
 
-> **运行时契约偏差（重要发现）**：官方 Python（`soulxsinger.py` 的 `infer`）在
-> `control="score"` 时把 prompt/target 的 f0 全部置零，音高只走 note_pitch；
-> 而第一阶段 C++ 运行时（`src/svs/conditioner.cpp:161-179`，以及项目的 parity
-> 参考 `tools/ref_svs.py:474-496`）在 score 模式下**仍把 meta 里的 f0 喂进
+> **运行时契约偏差（重要发现，已于 2026-12-23 修复）**：官方 Python
+> （`soulxsinger.py` 的 `infer`）在 `control="score"` 时把 prompt/target 的 f0 全部
+> 置零，音高只走 note_pitch；而第一阶段 C++ 运行时（`src/svs/conditioner.cpp`，以及
+> parity 参考 `tools/ref_svs.py`）当时在 score 模式下**仍把 meta 里的 f0 喂进
 > f0_encoder**。所以"带 f0 的 meta + score 模式"实际上是两个音高通道互相打架，
-> 上表 68% 那一行就是它。规避方式：score 模式不要写 f0（`score_to_meta.py` 默认
-> 如此；`build_prompt.py --omit-f0`）；采样器本身用 melody，不受影响。
-> 是否修 C++ 让它与官方一致，列为 P2 待定（改数值行为会破现有 parity 基线）。
+> 上表 68% 那一行就是它。
+>
+> **修复**：`Conditioner::run` 在 score 模式把 f0 bin 置 0（只用 note_pitch），
+> melody 模式才用 f0；`ref_svs.py` 同步修正；顺带对齐了 `--shift` 在 score 模式平移
+> prompt note_pitch 的行为（`soulxsinger.py:175-176`）。规避手段（score 不写 f0）
+> 不再需要。**修复前用「带 f0 的 meta + score」得到的结果不再能视为 faithful score
+> mode**；参考 dump 也必须用新 `ref_svs.py` 重生成（旧 dump 与新代码 cos 0.623）。
+> 采样器默认仍用 melody，不受影响。
 
 ---
 

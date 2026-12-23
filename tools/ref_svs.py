@@ -483,8 +483,17 @@ def main():
     feat_gt = run_preflow(target["phoneme"], shift_pitch(target["note_pitch"]),
                           target["note_type"])
 
-    pt_f0 = prompt["f0"] if prompt["f0"] is not None else torch.zeros_like(prompt["mel2note"]).float()
-    gt_f0 = target["f0"] if target["f0"] is not None else torch.zeros_like(target["mel2note"]).float()
+    # soulxsinger.py:121-153 -- the two control modes use exactly one pitch channel:
+    #   melody -> f0 is used (note_pitch is zeroed by shift_pitch)
+    #   score  -> note_pitch is used; gt_f0/pt_f0 are set to None, which becomes zeros
+    # Keep the mel2note length for the zeros so `len_prompt_mel` and the frame count
+    # stay the same (the length of f0 still truncates frames in preprocessing).
+    if melody:
+        pt_f0 = prompt["f0"] if prompt["f0"] is not None else torch.zeros_like(prompt["mel2note"]).float()
+        gt_f0 = target["f0"] if target["f0"] is not None else torch.zeros_like(target["mel2note"]).float()
+    else:
+        pt_f0 = torch.zeros_like(prompt["mel2note"]).float()
+        gt_f0 = torch.zeros_like(target["mel2note"]).float()
     len_prompt_mel = pt_f0.shape[1]
 
     f0_coarse_pt = f0_to_coarse(pt_f0)
