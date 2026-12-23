@@ -141,6 +141,12 @@ ggml-vulkan 在 Turing 上的 tiling 特性，**上游没有解决**，不是升
 - **cache on/off 用的是同一噪声**，因此这一对可以比：**mel 余弦 0.99948**（DiT 输出层面几乎一致），波形余弦 **0.901**。波形差异被 vocoder 放大是因为它是幅度+相位合成：mel 是归一化 log 域，`max_abs` 0.556 的局部离群经 `exp` 后是数倍的线性幅度差，且相位对输入极敏感。听感需要人工确认。
 - 与参考实现的数值一致性另有专项验证（同一噪声、逐阶段对拍）：`reference_mel 1.00000000`、`conditioning 0.99999956`、`velocity 0.99999586`、`vocos_spec 0.99997370`、`waveform 0.99992430`。详见 NOTES.md。
 
+> **2026-12-23 注**：上面这组对拍数字（以及本页其它 score 模式的参考对照）是在当时
+> score 模式**仍把 meta 里的 f0 喂进 f0_encoder** 时测的；官方 example 的 meta 自带 f0，
+> 所以属于旧行为。score 模式已改为与上游一致（f0 通道置零，音高只走 `note_pitch`），
+> 该配置的旧参考 dump 失效，详见 NOTES「score / melody 的 control 语义」。修复后
+> conditioning 对拍为 `0.99999912`。同配置的 A/B（cache on/off 等）不受影响。
+
 ## 听感差异归因（cache on/off）
 
 听感上 cache on/off 差异明显，用「交换 mel」把 DiT 和声码器的责任切开
@@ -264,4 +270,3 @@ VkFFT 确实快 7 倍，但绝对量是 **1.79 ms**，只占一次 7.9 s 请求�
 
 这个判断完全建立在「已把 iSTFT 权重修回 F16」之上：若仍是 F32（73.4 ms），VkFFT
 能省 73.1 ms（0.93%）——仍然不是决定性的。基准保留在仓库里，vocoder 若变化可重跑复查。
-

@@ -77,6 +77,10 @@ Vulkan 能力：`fp16: 1 | bf16: 1 | int dot: 1 | matrix cores: NV_coopmat2v`
 `vel_*_0.npy` 是按 `--vel-steps 2` 生成的，所以对拍时必须传 `--steps 2`，
 否则 cosine 只有 0.83（这是 t 不匹配，不是回归）。
 
+> **2026-12-23 注**：这张表是在 score 模式仍消费 meta 的 f0 时测的（官方 example 的
+> meta 带 f0）。score 模式改为 f0 置零后该配置的旧参考 dump 失效；重生成后
+> conditioning 为 0.99999912。见文末「score / melody 的 control 语义」。
+
 ---
 
 ## 性能
@@ -2334,4 +2338,3 @@ faithful 语义）。修前生成的 score 模式参考 dump（`build/ref2_new` 
 `conditioning.npy` / `vel_*.npy` / `waveform.npy`）已失效，要用新 `ref_svs.py`
 重生成；melody 模式不变。`score_to_meta.py` 的警告文案也改了（score 模式忽略 f0）。
 `--shift != 0` 的 score 模式结果同样会变（prompt 的 note_pitch 现在也平移）。
-
